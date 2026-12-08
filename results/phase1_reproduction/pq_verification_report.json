@@ -1,0 +1,39 @@
+{
+  "algorithm": "ML-DSA-44, ML-DSA-65, ML-DSA-87",
+  "test": "transaction-description signature verification",
+  "native_solana_transaction_verified": false,
+  "timestamp_utc": "2026-12-07T12:15:38.478381+00:00",
+  "variants": [
+    {
+      "algorithm": "ML-DSA-44",
+      "original_signature_accepted": true,
+      "modified_transaction_rejected": true,
+      "message_bytes": 180,
+      "public_key_bytes": 1312,
+      "secret_key_bytes": 2560,
+      "signature_bytes": 2420,
+      "status": "PASS"
+    },
+    {
+      "algorithm": "ML-DSA-65",
+      "original_signature_accepted": true,
+      "modified_transaction_rejected": true,
+      "message_bytes": 180,
+      "public_key_bytes": 1952,
+      "secret_key_bytes": 4032,
+      "signature_bytes": 3309,
+      "status": "PASS"
+    },
+    {
+      "algorithm": "ML-DSA-87",
+      "original_signature_accepted": true,
+      "modified_transaction_rejected": true,
+      "message_bytes": 180,
+      "public_key_bytes": 2592,
+      "secret_key_bytes": 4896,
+      "signature_bytes": 4627,
+      "status": "PASS"
+    }
+  ],
+  "status": "PASS"
+}

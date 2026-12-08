@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "distributed-pqc-framework"
+version = "2.0.0"
+description = "Distributed post-quantum transaction authentication and verification testbed (Solana-inspired)"
+requires-python = ">=3.10"
+readme = "README.md"
+license = { text = "MIT" }
+dependencies = [
+  "fastapi>=0.110", "uvicorn>=0.29", "httpx>=0.27", "pydantic>=2.6", "PyYAML>=6.0", "psutil>=5.9",
+  "cryptography>=42", "pqcrypto==1.0.0", "falcon-python==0.1.0",
+]
+[project.optional-dependencies]
+dashboard = ["streamlit>=1.32", "plotly>=5.20", "pandas>=2.0"]
+dev = ["pytest>=8", "pytest-timeout>=2.2"]
+
+[tool.setuptools.packages.find]
+include = ["dpqc*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -p no:cacheprovider"
+markers = [
+  "unit: pure-logic tests, no processes",
+  "integration: real coordinator + worker OS processes on localhost (one physical machine)",
+  "distributed: several independent worker processes on localhost (NOT multi-machine)",
+  "fault_tolerance: kills/partitions real worker processes",
+  "security: authentication and malformed-input tests",
+  "physical: requires real multiple laptops; skipped unless DPQC_PHYSICAL_COORDINATOR is set",
+]
+

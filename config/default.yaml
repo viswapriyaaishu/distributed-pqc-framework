@@ -1,0 +1,25 @@
+# Default configuration. Every value can be overridden by DPQC_<NAME> env vars
+# (e.g. DPQC_AUTH_TOKEN) or by command-line flags. NO IP addresses are
+# hard-coded: workers learn the coordinator address from --coordinator-url.
+coordinator_host: 0.0.0.0        # interface the coordinator listens on
+coordinator_port: 8000
+coordinator_url: http://127.0.0.1:8000   # used by workers/CLI/dashboard; set to http://<LAPTOP-A-IP>:8000
+worker_host: 0.0.0.0
+worker_port: 9001
+# auth_token: set via DPQC_AUTH_TOKEN (never commit a real token)
+
+heartbeat_interval_s: 2.0
+heartbeat_timeout_s: 6.0         # worker declared UNAVAILABLE after this silence
+probe_cooldown_s: 4.0            # circuit-breaker wait before a probe batch
+failure_threshold: 2             # consecutive dispatch failures => UNAVAILABLE
+
+scheduling_policy: least_outstanding   # round_robin | random | least_outstanding | capability_aware
+batch_size: 10                   # jobs per HTTP request (1 = one request per transaction)
+max_inflight_batches_per_worker: 2
+max_attempts: 3                  # bounded retries per job (includes first attempt)
+request_timeout_s: 30.0
+worker_wait_timeout_s: 30.0      # give up on pending jobs if no worker for this long
+
+db_path: results/dpqc.sqlite3
+results_dir: results
+cors_origins: ["http://localhost:8501", "http://127.0.0.1:8501"]

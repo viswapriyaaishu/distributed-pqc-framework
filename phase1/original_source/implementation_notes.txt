@@ -1,0 +1,39 @@
+﻿Package: pqcrypto
+Version: 1.0.0
+Wheel: pqcrypto-1.0.0-cp39-abi3-win_amd64.whl
+SHA256: D65D0FDBD2BFCFD80193D1D499142E63DD8EA6A072E1DC68B1B36FD49F9FDC8F
+Purpose: Record the exact downloaded wheel used for preliminary ML-DSA-44 experiments.
+Caution: A hash identifies the file; it does not independently prove the publisher or FIPS 204 compliance.
+
+Verification:
+- The wheel SHA-256 matches the checksum listed on the official PyPI release page for pqcrypto 1.0.0 Windows x86-64.
+- PyPI lists a publishing attestation linking the release artifact to backbone-hq/pqcrypto.
+- Upstream documentation says the underlying cryptographic implementations have not undergone a formal security audit.
+- This provenance check does not establish FIPS 204 algorithm conformance or FIPS 140 module validation.
+- Reference: https://pypi.org/project/pqcrypto/
+
+Upstream implementation review:
+- Repository: https://github.com/backbone-hq/pqcrypto
+- Upstream documentation describes Rust cryptographic implementations exposed through Python bindings.
+- The installed package includes a compiled native extension: pqcrypto.pyd.
+- The upstream README states that the underlying cryptographic implementations have not undergone a formal security audit.
+- The package metadata and successful sign/verify tests do not independently prove FIPS 204 algorithm conformance.
+- No FIPS 140 validation claim is made.
+- PyPI release information: https://pypi.org/project/pqcrypto/1.0.0/
+
+ACVP diagnostic follow-up:
+- The corrected external-interface diagnostic matched 89 of 90 expected outcomes.
+- The remaining mismatch is ML-DSA-87 pure-mode test case tcId 67.
+- That vector uses a 255-byte context and expects successful verification.
+- A separate local test showed that pqcrypto 1.0.0 raises ValueError: invalid context length when signing with a 255-byte context.
+- This is an observed limitation of the installed implementation/API; the test does not establish the underlying root cause.
+- SHAKE pre-hash output lengths require further verification against the applicable ACVP requirements.
+- Internal-interface test groups were skipped.
+- These diagnostic results do not establish FIPS conformance or FIPS 140 validation.
+
+ACVP mismatch investigation:
+- The corrected external-interface report records 89/90 expected outcomes matched, with one mismatch: ML-DSA-87 pure-mode tcId 67 (expected valid, reported invalid).
+- The vector uses a 255-byte context.
+- In a separate local sign/verify boundary experiment, the installed API accepted contexts up to 253 bytes and raised ValueError: invalid context length for 254- and 255-byte contexts.
+- The ACVP report records InvalidSignatureError: signature verification failed for tcId 67. This is the runner's observed error for that vector and is distinct from the ValueError observed in the separate boundary experiment.
+- These observations indicate a context-length handling limitation worth investigating; they do not independently establish its internal root cause.

@@ -1,0 +1,26 @@
+{
+  "timestamp_utc": "2026-12-07T12:15:38.410353+00:00",
+  "python_version": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]",
+  "platform": "Linux-6.18.44-fc-v1300-x86_64-with-glibc2.39",
+  "machine": "x86_64",
+  "cpu_model": "x86_64",
+  "logical_cpu_count": 1,
+  "cryptography_version": "50.0.2",
+  "pqcrypto_version": "1.0.0",
+  "message_bytes": 49,
+  "warmups_per_operation": 10,
+  "batches": 15,
+  "iterations_per_batch": 100,
+  "algorithms": [
+    "Ed25519",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
+  ],
+  "notes": [
+    "Local cryptographic microbenchmark; not a network or Solana throughput test.",
+    "Signing and verification reuse a key pair.",
+    "Timing includes Python wrapper and library overhead.",
+    "Implementation provenance and formal validation status are documented separately."
+  ]
+}

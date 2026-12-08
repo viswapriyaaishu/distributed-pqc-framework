@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="490" viewBox="0 0 1200 490">
+<rect width="100%" height="100%" fill="white"/>
+<style>text{font-family:Arial,sans-serif;fill:#222}.title{font-size:22px;font-weight:bold}.label{font-size:14px}.note{font-size:12px;fill:#555}</style>
+<text x="30" y="35" class="title">Signature Payload and Verification-Time Estimates</text>
+<text x="45" y="78" class="label">Signature payload (KiB)</text>
+<line x1="45" y1="365" x2="565" y2="365" stroke="#555"/>
+<rect x="75.00" y="361.54" width="70.00" height="3.46" fill="#3984D6"/>
+<text x="110.00" y="353.54" text-anchor="middle" class="label">625.0</text>
+<text x="110.00" y="389" text-anchor="middle" class="label">Ed25519</text>
+<rect x="205.00" y="234.25" width="70.00" height="130.75" fill="#16A085"/>
+<text x="240.00" y="226.25" text-anchor="middle" class="label">23,632.8</text>
+<text x="240.00" y="389" text-anchor="middle" class="label">ML-DSA-44</text>
+<rect x="335.00" y="186.21" width="70.00" height="178.79" fill="#E39B36"/>
+<text x="370.00" y="178.21" text-anchor="middle" class="label">32,314.5</text>
+<text x="370.00" y="389" text-anchor="middle" class="label">ML-DSA-65</text>
+<rect x="465.00" y="115.00" width="70.00" height="250.00" fill="#9368C8"/>
+<text x="500.00" y="110.00" text-anchor="middle" class="label">45,185.5</text>
+<text x="500.00" y="389" text-anchor="middle" class="label">ML-DSA-87</text>
+<text x="635" y="78" class="label">Estimated serial verification time (s)</text>
+<line x1="635" y1="365" x2="1155" y2="365" stroke="#555"/>
+<rect x="665.00" y="287.87" width="70.00" height="77.13" fill="#3984D6"/>
+<text x="700.00" y="279.87" text-anchor="middle" class="label">0.87</text>
+<text x="700.00" y="389" text-anchor="middle" class="label">Ed25519</text>
+<rect x="795.00" y="279.26" width="70.00" height="85.74" fill="#16A085"/>
+<text x="830.00" y="271.26" text-anchor="middle" class="label">0.96</text>
+<text x="830.00" y="389" text-anchor="middle" class="label">ML-DSA-44</text>
+<rect x="925.00" y="229.05" width="70.00" height="135.95" fill="#E39B36"/>
+<text x="960.00" y="221.05" text-anchor="middle" class="label">1.53</text>
+<text x="960.00" y="389" text-anchor="middle" class="label">ML-DSA-65</text>
+<rect x="1055.00" y="115.00" width="70.00" height="250.00" fill="#9368C8"/>
+<text x="1090.00" y="110.00" text-anchor="middle" class="label">2.81</text>
+<text x="1090.00" y="389" text-anchor="middle" class="label">ML-DSA-87</text>
+<text x="30" y="420" class="label">Workload: 10,000 transactions x 1 signature each</text>
+<text x="30" y="445" class="note">Verification estimates use local benchmark timings; not Solana validator measurements.</text>
+</svg>

@@ -1,0 +1,49 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.pytest_cache/
+*.egg-info/
+results/workloads/*.jsonl.gz
+results/dpqc.sqlite3*
+results/*.log
+.streamlit/secrets.toml
+
+# Additional secret and local-file protection
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+*.db
+*.sqlite
+*.sqlite3
+
+# SQLite database sidecar files
+*.sqlite3-*
+*.sqlite-*
+*.db-*
+
+# Runtime logs
+*.log
+
+docs/reference/Final_Presentation.pdf
+
+# Large raw experiment job exports
+results/**/all_jobs.csv
+results/**/all_jobs.json
+
+# Local-only raw experiment data (keep out of public Git history)
+results/exports/
+results/*-export/
+results/suites/
+results/phase2_localhost_validation/exports/
+results/phase2_localhost_validation/suites/
+results/phase2_microbench/*.env.json
+results/final_evidence/exports/
+
+# Keep raw suite and machine-specific microbenchmark data local
+results/suites/
+results/phase2_microbench/

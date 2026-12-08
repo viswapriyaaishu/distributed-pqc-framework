@@ -1,0 +1,19 @@
+{
+  "provenance": "Transcribed by hand from Final_Presentation.pdf (Phase 1 final review), slides 10, 12 and 14. These are the team's ORIGINAL Phase 1 measurements on their own Windows machine (hardware not recorded in the deck). Preserved unmodified; never overwritten by Phase 2 data.",
+  "methodology": "15 batches x 100 iterations, 10 warm-ups, median of batch means (ms), SD across batch means",
+  "local_crypto_benchmark_ms": {
+    "Ed25519":   {"keygen": 0.0409, "keygen_sd": 0.0043, "sign": 0.0348,  "sign_sd": 0.0007, "verify": 0.1021, "verify_sd": 0.0086},
+    "ML-DSA-44": {"keygen": 0.1605, "keygen_sd": 0.0146, "sign": 7.6794,  "sign_sd": 0.3905, "verify": 0.1414, "verify_sd": 0.0050},
+    "ML-DSA-65": {"keygen": 0.2477, "keygen_sd": 0.0138, "sign": 10.5000, "sign_sd": 0.5899, "verify": 0.2914, "verify_sd": 0.0111},
+    "ML-DSA-87": {"keygen": 0.5206, "keygen_sd": 0.0831, "sign": 16.7464, "sign_sd": 2.5470, "verify": 0.5933, "verify_sd": 0.0842}
+  },
+  "sizes_bytes": {
+    "Ed25519":   {"public": 32,   "secret": 32,   "signature": 64},
+    "ML-DSA-44": {"public": 1312, "secret": 2560, "signature": 2420},
+    "ML-DSA-65": {"public": 1952, "secret": 4032, "signature": 3309},
+    "ML-DSA-87": {"public": 2592, "secret": 4896, "signature": 4627}
+  },
+  "idealized_simulation_10000_tx_serial_verify_s": {"Ed25519": 1.021, "ML-DSA-44": 1.414, "ML-DSA-65": 2.914, "ML-DSA-87": 5.933},
+  "idealized_simulation_note": "Serial time divided by worker count: arithmetic, NOT measured parallelism (stated as such in the deck). Phase 2 replaces this with measured distributed execution.",
+  "phase1_tests": "5 unit tests passing; native Solana transaction verification: NOT implemented"
+}
