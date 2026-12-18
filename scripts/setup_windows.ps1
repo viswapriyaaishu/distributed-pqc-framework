@@ -16,8 +16,14 @@ Write-Host "Using: $pyCmd"
 
 if (-not (Test-Path ".venv")) { Invoke-Expression "$pyCmd -m venv .venv" }
 & $script:Py -m pip install --upgrade pip
-& $script:Py -m pip install -r requirements.txt
-& $script:Py -m pip install -e . --no-deps
+
+# Install core dependencies and development/test tools.
+& $script:Py -m pip install -e ".[dev]"
+
+# Install dashboard dependencies unless explicitly disabled.
+if (-not $NoDashboardDeps) {
+    & $script:Py -m pip install -e ".[dashboard]"
+}
 
 $envFile = Join-Path $script:Root ".env"
 if (-not (Test-Path $envFile)) {
@@ -33,5 +39,5 @@ if (-not (Test-Path $envFile)) {
 
 Write-Host "`nThis laptop's IPv4 addresses:"
 Get-LanAddresses | Format-Table -AutoSize
-& $script:Py -c "import dpqc, pqcrypto, cryptography; print('dpqc', dpqc.__version__, 'imports OK')"
+& $script:Py -c "import dpqc, pqcrypto, cryptography, falcon_python; from dpqc.crypto import ALGORITHMS; print('Core imports OK'); print('Algorithms:', ', '.join(ALGORITHMS))"
 Write-Host "Setup complete. Next: .\scripts\open_firewall.ps1 (as Administrator), then start_coordinator.ps1 / start_worker.ps1"

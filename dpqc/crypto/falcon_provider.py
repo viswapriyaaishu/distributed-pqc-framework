@@ -5,8 +5,7 @@ This is not a claim of FIPS 206 / final FN-DSA compliance.
 """
 from __future__ import annotations
 
-from .base import CryptoProvider, MalformedInputError
-
+from .base import CryptoError, CryptoProvider, MalformedInputError
 
 FALCON_SIZES = {
     # (public key, secret key, maximum signature size)
@@ -20,7 +19,7 @@ class FalconProvider(CryptoProvider):
 
     def __init__(self, name: str):
         if name not in FALCON_SIZES:
-            raise ValueError(f"unsupported Falcon parameter set: {name}")
+            raise ValueError(f"unsupported Falcon parameter set {name}")
 
         from falcon_python import Falcon512, Falcon1024
 
@@ -29,15 +28,25 @@ class FalconProvider(CryptoProvider):
             "Falcon-512": Falcon512,
             "Falcon-1024": Falcon1024,
         }[name]
-
         self._pk, self._sk, self._sig = FALCON_SIZES[name]
 
     def generate_keypair(self) -> tuple[bytes, bytes]:
         try:
             public_key, secret_key = self._falcon.generate_keypair()
-            return bytes(public_key), bytes(secret_key)
+            public_key = bytes(public_key)
+            secret_key = bytes(secret_key)
+
+            if len(public_key) != self._pk or len(secret_key) != self._sk:
+                raise CryptoError(
+                    f"{self.name} generated keys with unexpected lengths"
+                )
+
+            return public_key, secret_key
+
+        except CryptoError:
+            raise
         except Exception as exc:
-            raise MalformedInputError(
+            raise CryptoError(
                 f"{self.name} key generation failed: {exc}"
             ) from exc
 
@@ -49,11 +58,10 @@ class FalconProvider(CryptoProvider):
             raise MalformedInputError("invalid secret key length")
 
         try:
-            signature = self._falcon.detached_sign(secret_key, message)
-            signature = bytes(signature)
+            signature = bytes(self._falcon.detached_sign(secret_key, message))
 
             if not signature or len(signature) > self._sig:
-                raise MalformedInputError(
+                raise CryptoError(
                     f"{self.name} produced an invalid signature length"
                 )
 
@@ -61,17 +69,14 @@ class FalconProvider(CryptoProvider):
 
         except MalformedInputError:
             raise
+        except CryptoError:
+            raise
         except Exception as exc:
             raise MalformedInputError(
                 f"{self.name} signing failed: {exc}"
             ) from exc
 
-    def verify(
-        self,
-        message: bytes,
-        signature: bytes,
-        public_key: bytes,
-    ) -> bool:
+    def verify(self, message: bytes, signature: bytes, public_key: bytes) -> bool:
         if not isinstance(public_key, bytes) or len(public_key) != self._pk:
             raise MalformedInputError("invalid public key length")
 
@@ -81,9 +86,6 @@ class FalconProvider(CryptoProvider):
         if not isinstance(signature, bytes):
             return False
 
-        # Falcon signatures are variable-length compressed values.
-        # Reject empty or oversized signatures, but do not require an
-        # exact signature length.
         if not signature or len(signature) > self._sig:
             return False
 
@@ -93,7 +95,6 @@ class FalconProvider(CryptoProvider):
             )
             return result is True
         except Exception:
-            # Invalid signatures are verification rejections.
             return False
 
     def get_public_key_size(self) -> int:
@@ -103,5 +104,4 @@ class FalconProvider(CryptoProvider):
         return self._sk
 
     def get_signature_size(self) -> int:
-        # Maximum supported signature size, not a fixed generated length.
         return self._sig

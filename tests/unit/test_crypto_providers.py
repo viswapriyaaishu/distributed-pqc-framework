@@ -96,3 +96,45 @@ def test_unknown_algorithm():
 
 def test_canonical_json_is_key_order_independent():
     assert canonical_json({"a": 1, "b": 2}) == canonical_json({"b": 2, "a": 1}) == b'{"a":1,"b":2}'
+
+@pytest.mark.parametrize("name", ["Falcon-512", "Falcon-1024"])
+def test_falcon_rejects_invalid_secret_key_length(name):
+    provider = get_provider(name)
+
+    with pytest.raises(MalformedInputError):
+        provider.sign(b"test message", b"\x00")
+
+
+@pytest.mark.parametrize("name", ["Falcon-512", "Falcon-1024"])
+def test_falcon_rejects_non_bytes_message(name):
+    provider = get_provider(name)
+    _, secret_key = provider.generate_keypair()
+
+    with pytest.raises(MalformedInputError):
+        provider.sign("not bytes", secret_key)
+
+
+@pytest.mark.parametrize("name", ["Falcon-512", "Falcon-1024"])
+def test_falcon_rejects_empty_signature(name):
+    provider = get_provider(name)
+    public_key, _ = provider.generate_keypair()
+
+    assert provider.verify(b"message", b"", public_key) is False
+
+
+@pytest.mark.parametrize("name", ["Falcon-512", "Falcon-1024"])
+def test_falcon_rejects_oversized_signature(name):
+    provider = get_provider(name)
+    public_key, _ = provider.generate_keypair()
+
+    oversized = b"\x00" * (provider.get_signature_size() + 1)
+
+    assert provider.verify(b"message", oversized, public_key) is False
+
+
+@pytest.mark.parametrize("name", ["Falcon-512", "Falcon-1024"])
+def test_falcon_rejects_non_bytes_signature(name):
+    provider = get_provider(name)
+    public_key, _ = provider.generate_keypair()
+
+    assert provider.verify(b"message", "not bytes", public_key) is False
