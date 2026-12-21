@@ -95,6 +95,21 @@ CREATE TABLE IF NOT EXISTS pbft_checkpoints (
     created_at REAL NOT NULL
 );
 
+-- A replica can issue only one CHECKPOINT digest per epoch and sequence.
+CREATE TABLE IF NOT EXISTS pbft_checkpoint_votes (
+    replica_id TEXT NOT NULL,
+    membership_epoch INTEGER NOT NULL,
+    sequence_number INTEGER NOT NULL,
+    state_digest TEXT NOT NULL,
+    message_hash TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (
+        replica_id,
+        membership_epoch,
+        sequence_number
+    )
+);
+
 -- A replica can issue only one VIEW-CHANGE digest for a target view.
 CREATE TABLE IF NOT EXISTS pbft_view_change_votes (
     replica_id TEXT NOT NULL,
@@ -162,7 +177,7 @@ class PBFTStorage:
                 self.conn.execute("BEGIN IMMEDIATE")
                 yield self.conn
                 self.conn.execute("COMMIT")
-            except Exception:
+            except BaseException:
                 if self.conn.in_transaction:
                     self.conn.execute("ROLLBACK")
                 raise

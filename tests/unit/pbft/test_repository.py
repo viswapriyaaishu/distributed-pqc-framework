@@ -1,4 +1,5 @@
 import base64
+import sqlite3
 
 import pytest
 
@@ -8,6 +9,7 @@ from dpqc.pbft.authentication import (
 )
 from dpqc.pbft.membership import ReplicaMember, ReplicaMembership
 from dpqc.pbft.repository import (
+    PBFTCheckpointConflict,
     PBFTIdentityMismatch,
     PBFTRepositoryError,
     PBFTLocalVoteConflict,
@@ -259,8 +261,6 @@ def test_protocol_state_survives_reopening(tmp_path):
     repository.advance_protocol_state(
         current_view=2,
         next_sequence=15,
-        low_watermark=10,
-        high_watermark=1010,
         last_executed=9,
     )
     storage.close()
@@ -270,8 +270,8 @@ def test_protocol_state_survives_reopening(tmp_path):
 
     assert state["current_view"] == 2
     assert state["next_sequence"] == 15
-    assert state["low_watermark"] == 10
-    assert state["high_watermark"] == 1010
+    assert state["low_watermark"] == 0
+    assert state["high_watermark"] == 1000
     assert state["last_executed"] == 9
 
     reopened_storage.close()
@@ -288,6 +288,27 @@ def test_protocol_state_cannot_move_backwards(tmp_path):
         repository.advance_protocol_state(current_view=2)
 
     assert repository.get_state()["current_view"] == 3
+    storage.close()
+
+
+def test_low_watermark_cannot_advance_without_stable_checkpoint(tmp_path):
+    storage, repository, _ = make_repository(
+        tmp_path / "watermark-without-checkpoint.sqlite3"
+    )
+
+    with pytest.raises(
+        PBFTRepositoryError,
+        match="stable checkpoint",
+    ):
+        repository.advance_protocol_state(
+            low_watermark=10,
+            high_watermark=1010,
+        )
+
+    state = repository.get_state()
+    assert state["low_watermark"] == 0
+    assert state["high_watermark"] == 1000
+
     storage.close()
 
 
@@ -663,6 +684,112 @@ def test_append_verified_message_rejects_invalid_view_change_evidence(tmp_path):
     assert repository.get_message_count() == 0
     storage.close()
 
+
+
+def test_remote_view_change_persists_vote_and_message_atomically(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "replica.sqlite3"
+    )
+    message = make_view_change(identities[1], repository.membership)
+
+    assert repository.append_verified_message(message) is True
+
+    votes = storage.query(
+        "SELECT * FROM pbft_view_change_votes"
+    )
+    assert len(votes) == 1
+    assert votes[0]["replica_id"] == "replica-2"
+    assert votes[0]["membership_epoch"] == 1
+    assert votes[0]["target_view"] == 1
+
+    stored = repository.get_view_change_messages(1)
+    assert stored == [message]
+
+    storage.close()
+
+
+def test_remote_view_change_exact_retransmission_is_idempotent(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "replica.sqlite3"
+    )
+    message = make_view_change(identities[1], repository.membership)
+
+    assert repository.append_verified_message(message) is True
+    assert repository.append_verified_message(message) is False
+
+    assert len(storage.query(
+        "SELECT * FROM pbft_view_change_votes"
+    )) == 1
+    assert repository.get_message_count() == 1
+
+    storage.close()
+
+
+def test_remote_view_change_conflicting_vote_is_rejected(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "replica.sqlite3"
+    )
+    message = make_view_change(identities[1], repository.membership)
+
+    with storage.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO pbft_view_change_votes (
+                replica_id, membership_epoch, target_view,
+                message_hash, payload_digest, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "replica-2",
+                1,
+                1,
+                "existing-message-hash",
+                "existing-payload-digest",
+                1.0,
+            ),
+        )
+
+    with pytest.raises(
+        PBFTViewChangeConflict,
+        match="already issued a different VIEW-CHANGE",
+    ):
+        repository.append_verified_message(message)
+
+    assert repository.get_message_count() == 0
+
+    storage.close()
+
+
+def test_remote_view_change_vote_rolls_back_if_message_insert_fails(
+    tmp_path,
+):
+    storage, repository, identities = make_repository(
+        tmp_path / "replica.sqlite3"
+    )
+    message = make_view_change(identities[1], repository.membership)
+
+    with storage.transaction() as conn:
+        conn.execute(
+            """
+            CREATE TRIGGER reject_view_change_message
+            BEFORE INSERT ON pbft_messages
+            WHEN NEW.message_type = 'VIEW-CHANGE'
+            BEGIN
+                SELECT RAISE(ABORT, 'forced message insertion failure');
+            END;
+            """
+        )
+
+    with pytest.raises(Exception, match="forced message insertion failure"):
+        repository.append_verified_message(message)
+
+    assert storage.query(
+        "SELECT * FROM pbft_view_change_votes"
+    ) == []
+    assert repository.get_message_count() == 0
+
+    storage.close()
 
 def test_local_view_change_rejects_invalid_evidence_without_vote_lock(tmp_path):
     storage, repository, identities = make_repository(
@@ -1288,5 +1415,860 @@ def test_get_accepted_new_view_rejects_missing_installed_request(tmp_path):
 
     with pytest.raises(PBFTRepositoryError):
         repository.get_accepted_new_view(1)
+
+    storage.close()
+
+
+def make_prepare_at_slot(identity, *, view=0, sequence=1, digest="a" * 64):
+    return sign_pbft_message(
+        identity,
+        "PREPARE",
+        {
+            "membership_epoch": 1,
+            "view": view,
+            "sequence": sequence,
+            "request_digest": digest,
+        },
+    )
+
+
+def test_local_vote_rejects_new_vote_from_old_view(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "replica.sqlite3"
+    )
+
+    repository.advance_protocol_state(current_view=1)
+    stale_vote = make_prepare_at_slot(
+        identities[0],
+        view=0,
+        sequence=1,
+    )
+
+    with pytest.raises(
+        PBFTRepositoryError,
+        match="outside the current view",
+    ):
+        repository.record_local_vote(stale_vote)
+
+    assert storage.query("SELECT * FROM pbft_local_votes") == []
+    assert repository.get_message_count() == 0
+
+    storage.close()
+
+
+def test_local_vote_rejects_sequence_at_low_watermark(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "replica.sqlite3"
+    )
+
+    # Seed the watermark directly: this test isolates local-vote
+    # rejection at the low watermark, not checkpoint certification.
+    with storage.transaction() as conn:
+        conn.execute(
+            "UPDATE pbft_state SET low_watermark = 1 WHERE singleton = 1"
+        )
+
+    vote = make_prepare_at_slot(
+        identities[0],
+        sequence=1,
+    )
+
+    with pytest.raises(
+        PBFTRepositoryError,
+        match="at or below the low watermark",
+    ):
+        repository.record_local_vote(vote)
+
+    assert storage.query("SELECT * FROM pbft_local_votes") == []
+    assert repository.get_message_count() == 0
+
+    storage.close()
+
+
+def test_local_vote_rejects_sequence_above_high_watermark(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "replica.sqlite3"
+    )
+
+    # The initial high watermark is 1000 and is monotonic.
+    # Sequence 1001 must therefore be rejected.
+    vote = make_prepare_at_slot(
+        identities[0],
+        sequence=1001,
+    )
+
+    with pytest.raises(
+        PBFTRepositoryError,
+        match="above the high watermark",
+    ):
+        repository.record_local_vote(vote)
+
+    assert storage.query("SELECT * FROM pbft_local_votes") == []
+    assert repository.get_message_count() == 0
+
+    storage.close()
+
+
+def test_local_vote_exact_replay_survives_watermark_advancement(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "replica.sqlite3"
+    )
+
+    original = make_prepare_at_slot(
+        identities[0],
+        view=0,
+        sequence=1,
+    )
+
+    first = repository.record_local_vote(original)
+
+    # Seed an advanced watermark to test exact replay of an already
+    # persisted vote. Checkpoint certification is tested separately.
+    with storage.transaction() as conn:
+        conn.execute(
+            """
+            UPDATE pbft_state
+            SET low_watermark = 1, high_watermark = 1001
+            WHERE singleton = 1
+            """
+        )
+
+    replay = repository.record_local_vote(original)
+
+    assert first == original
+    assert replay == first
+
+    votes = storage.query("SELECT * FROM pbft_local_votes")
+    assert len(votes) == 1
+    assert repository.get_message_count() == 1
+
+    storage.close()
+
+def _insert_executed_checkpoint_entry(
+    storage,
+    repository,
+    identities,
+    sequence,
+    *,
+    kind="TRANSACTION",
+    result="ACCEPTED",
+):
+    import time
+
+    from dpqc.crypto import get_provider
+    from dpqc.distributed.serialization import b64e, canonical_json
+    from dpqc.pbft.messages import (
+        TransactionRequest,
+        no_op_request_digest,
+        transaction_request_digest,
+    )
+
+    if kind == "NO-OP":
+        digest = no_op_request_digest(repository.membership_epoch, sequence)
+        payload = {
+            "membership_epoch": repository.membership_epoch,
+            "view": 0,
+            "sequence": sequence,
+            "request_digest": digest,
+            "no_op": True,
+        }
+    else:
+        provider = get_provider("Ed25519")
+        public_key, secret_key = provider.generate_keypair()
+        message = f"checkpoint transaction {sequence}".encode()
+        signature = provider.sign(message, secret_key)
+
+        request = TransactionRequest(
+            request_id=f"checkpoint-request-{sequence}",
+            client_id="checkpoint-client",
+            client_timestamp=sequence,
+            tx_id=f"checkpoint-tx-{sequence}",
+            algorithm="Ed25519",
+            public_key_b64=b64e(public_key),
+            message_b64=b64e(message),
+            signature_b64=b64e(signature),
+        )
+
+        digest = transaction_request_digest(request)
+        payload = {
+            "membership_epoch": repository.membership_epoch,
+            "view": 0,
+            "sequence": sequence,
+            "request_digest": digest,
+            "request": request.model_dump(mode="json"),
+        }
+
+    primary = repository.membership.primary_for_view(0)
+    primary_identity = next(
+        identity
+        for identity in identities
+        if identity.replica_id == primary.identity.replica_id
+    )
+
+    pre_prepare = sign_pbft_message(
+        primary_identity,
+        "PRE-PREPARE",
+        payload,
+    )
+
+    with storage.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO pbft_slots (
+                view_number,
+                sequence_number,
+                request_digest,
+                pre_prepare_json,
+                prepared,
+                committed,
+                executed
+            )
+            VALUES (?, ?, ?, ?, 1, 1, 1)
+            """,
+            (
+                0,
+                sequence,
+                digest,
+                canonical_json(pre_prepare).decode("utf-8"),
+            ),
+        )
+
+        if kind == "TRANSACTION":
+            conn.execute(
+                """
+                INSERT INTO pbft_requests (
+                    client_id,
+                    request_id,
+                    request_digest,
+                    request_json,
+                    status,
+                    sequence_number,
+                    result_json,
+                    first_seen_at
+                )
+                VALUES (?, ?, ?, ?, 'EXECUTED', ?, ?, ?)
+                """,
+                (
+                    request.client_id,
+                    request.request_id,
+                    digest,
+                    canonical_json(
+                        request.model_dump(mode="json")
+                    ).decode("utf-8"),
+                    sequence,
+                    canonical_json({"result": result}).decode("utf-8"),
+                    time.time(),
+                ),
+            )
+
+        conn.execute(
+            """
+            UPDATE pbft_state
+            SET next_sequence = ?, last_executed = ?
+            WHERE singleton = 1
+            """,
+            (sequence + 1, sequence),
+        )
+
+    return digest
+
+
+def test_checkpoint_snapshot_contains_executed_transaction(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "checkpoint-transaction.sqlite3"
+    )
+
+    digest = _insert_executed_checkpoint_entry(
+        storage, repository, identities, 1
+    )
+
+    snapshot = repository.build_checkpoint_snapshot(1)
+
+    assert snapshot["protocol"] == "DPQC-PBFT-CHECKPOINT-V1"
+    assert snapshot["membership_epoch"] == repository.membership_epoch
+    assert snapshot["sequence"] == 1
+    assert snapshot["entries"] == [
+        {
+            "sequence": 1,
+            "request_digest": digest,
+            "kind": "TRANSACTION",
+            "client_id": "checkpoint-client",
+            "request_id": "checkpoint-request-1",
+            "result": "ACCEPTED",
+        }
+    ]
+
+    storage.close()
+
+
+def test_checkpoint_snapshot_contains_executed_no_op(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "checkpoint-noop.sqlite3"
+    )
+
+    digest = _insert_executed_checkpoint_entry(
+        storage,
+        repository,
+        identities,
+        1,
+        kind="NO-OP",
+    )
+
+    snapshot = repository.build_checkpoint_snapshot(1)
+
+    assert snapshot["entries"] == [
+        {
+            "sequence": 1,
+            "request_digest": digest,
+            "kind": "NO-OP",
+            "result": "NO-OP",
+        }
+    ]
+
+    storage.close()
+
+
+def test_checkpoint_snapshot_rejects_missing_executed_sequence(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "checkpoint-missing.sqlite3"
+    )
+
+    _insert_executed_checkpoint_entry(
+        storage, repository, identities, 2
+    )
+
+    with pytest.raises(PBFTRepositoryError):
+        repository.build_checkpoint_snapshot(2)
+
+    storage.close()
+
+
+def test_checkpoint_snapshot_rejects_multiple_executed_slots(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "checkpoint-duplicate.sqlite3"
+    )
+
+    digest = _insert_executed_checkpoint_entry(
+        storage, repository, identities, 1
+    )
+
+    with storage.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO pbft_slots (
+                view_number,
+                sequence_number,
+                request_digest,
+                pre_prepare_json,
+                prepared,
+                committed,
+                executed
+            )
+            SELECT 1, sequence_number, request_digest,
+                   pre_prepare_json, 1, 1, 1
+            FROM pbft_slots
+            WHERE view_number = 0 AND sequence_number = 1
+            """
+        )
+
+    with pytest.raises(PBFTRepositoryError):
+        repository.build_checkpoint_snapshot(1)
+
+    storage.close()
+
+
+def test_checkpoint_snapshot_rejects_tampered_execution_result(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "checkpoint-tampered.sqlite3"
+    )
+
+    _insert_executed_checkpoint_entry(
+        storage, repository, identities, 1
+    )
+
+    with storage.transaction() as conn:
+        conn.execute(
+            """
+            UPDATE pbft_requests
+            SET result_json = ?
+            WHERE client_id = ? AND request_id = ?
+            """,
+            (
+                '{"result":"UNKNOWN"}',
+                "checkpoint-client",
+                "checkpoint-request-1",
+            ),
+        )
+
+    with pytest.raises(PBFTRepositoryError):
+        repository.build_checkpoint_snapshot(1)
+
+    storage.close()
+
+
+def test_checkpoint_snapshot_digest_is_deterministic(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "checkpoint-digest.sqlite3"
+    )
+
+    _insert_executed_checkpoint_entry(
+        storage, repository, identities, 1
+    )
+
+    first = repository.build_checkpoint_snapshot(1)
+    second = repository.build_checkpoint_snapshot(1)
+
+    first_digest = repository.checkpoint_snapshot_digest(first)
+    second_digest = repository.checkpoint_snapshot_digest(second)
+
+    assert first == second
+    assert first_digest == second_digest
+    assert len(first_digest) == 64
+
+    storage.close()
+
+def _make_local_checkpoint_message(repository, identity, sequence, state_digest):
+    payload = {
+        "membership_epoch": repository.membership_epoch,
+        "sequence": sequence,
+        "state_digest": state_digest,
+    }
+    return sign_pbft_message(identity, "CHECKPOINT", payload)
+
+
+def test_record_local_checkpoint_persists_and_replays(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "checkpoint-record.sqlite3"
+    )
+
+    _insert_executed_checkpoint_entry(
+        storage, repository, identities, 1
+    )
+    snapshot = repository.build_checkpoint_snapshot(1)
+    digest = repository.checkpoint_snapshot_digest(snapshot)
+    message = _make_local_checkpoint_message(
+        repository, identities[0], 1, digest
+    )
+
+    first = repository.record_local_checkpoint(message)
+    replay = repository.record_local_checkpoint(message)
+
+    assert first == message
+    assert replay == first
+
+    votes = storage.query(
+        "SELECT * FROM pbft_checkpoint_votes"
+    )
+    messages = storage.query(
+        "SELECT * FROM pbft_messages WHERE message_type = 'CHECKPOINT'"
+    )
+
+    assert len(votes) == 1
+    assert len(messages) == 1
+
+    storage.close()
+
+
+def test_record_local_checkpoint_rejects_conflicting_digest(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "checkpoint-conflict.sqlite3"
+    )
+
+    _insert_executed_checkpoint_entry(
+        storage, repository, identities, 1
+    )
+    snapshot = repository.build_checkpoint_snapshot(1)
+    digest = repository.checkpoint_snapshot_digest(snapshot)
+
+    first_message = _make_local_checkpoint_message(
+        repository, identities[0], 1, digest
+    )
+    repository.record_local_checkpoint(first_message)
+
+    conflicting_message = _make_local_checkpoint_message(
+        repository, identities[0], 1, "f" * 64
+    )
+
+    with pytest.raises(PBFTCheckpointConflict):
+        repository.record_local_checkpoint(conflicting_message)
+
+    votes = storage.query(
+        "SELECT * FROM pbft_checkpoint_votes"
+    )
+    messages = storage.query(
+        "SELECT * FROM pbft_messages WHERE message_type = 'CHECKPOINT'"
+    )
+
+    assert len(votes) == 1
+    assert len(messages) == 1
+
+    storage.close()
+
+
+def test_record_local_checkpoint_rejects_wrong_snapshot_digest(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "checkpoint-wrong-digest.sqlite3"
+    )
+
+    _insert_executed_checkpoint_entry(
+        storage, repository, identities, 1
+    )
+
+    wrong_message = _make_local_checkpoint_message(
+        repository, identities[0], 1, "f" * 64
+    )
+
+    with pytest.raises(PBFTRepositoryError):
+        repository.record_local_checkpoint(wrong_message)
+
+    votes = storage.query(
+        "SELECT * FROM pbft_checkpoint_votes"
+    )
+    messages = storage.query(
+        "SELECT * FROM pbft_messages WHERE message_type = 'CHECKPOINT'"
+    )
+
+    assert votes == []
+    assert messages == []
+
+    storage.close()
+
+
+def test_record_local_checkpoint_rejects_non_local_signer(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "checkpoint-wrong-signer.sqlite3"
+    )
+
+    _insert_executed_checkpoint_entry(
+        storage, repository, identities, 1
+    )
+    snapshot = repository.build_checkpoint_snapshot(1)
+    digest = repository.checkpoint_snapshot_digest(snapshot)
+
+    wrong_signer_message = _make_local_checkpoint_message(
+        repository, identities[1], 1, digest
+    )
+
+    with pytest.raises(PBFTIdentityMismatch):
+        repository.record_local_checkpoint(wrong_signer_message)
+
+    assert storage.query(
+        "SELECT * FROM pbft_checkpoint_votes"
+    ) == []
+
+    storage.close()
+
+
+def test_local_checkpoint_database_failure_rolls_back_vote(tmp_path):
+    import sqlite3
+
+    storage, repository, identities = make_repository(
+        tmp_path / "checkpoint-rollback.sqlite3"
+    )
+
+    _insert_executed_checkpoint_entry(
+        storage, repository, identities, 1
+    )
+    snapshot = repository.build_checkpoint_snapshot(1)
+    digest = repository.checkpoint_snapshot_digest(snapshot)
+    message = _make_local_checkpoint_message(
+        repository, identities[0], 1, digest
+    )
+
+    with storage.transaction() as conn:
+        conn.execute(
+            """
+            CREATE TRIGGER reject_checkpoint_message
+            BEFORE INSERT ON pbft_messages
+            WHEN NEW.message_type = 'CHECKPOINT'
+            BEGIN
+                SELECT RAISE(ABORT, 'injected checkpoint persistence failure');
+            END
+            """
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        repository.record_local_checkpoint(message)
+
+    votes = storage.query(
+        "SELECT * FROM pbft_checkpoint_votes"
+    )
+    messages = storage.query(
+        "SELECT * FROM pbft_messages WHERE message_type = 'CHECKPOINT'"
+    )
+
+    assert votes == []
+    assert messages == []
+
+    with storage.transaction() as conn:
+        conn.execute("DROP TRIGGER reject_checkpoint_message")
+
+    persisted = repository.record_local_checkpoint(message)
+    assert persisted == message
+
+    assert len(storage.query(
+        "SELECT * FROM pbft_checkpoint_votes"
+    )) == 1
+
+    storage.close()
+
+
+def make_checkpoint(identity, *, sequence=1, digest="a" * 64, epoch=1):
+    return sign_pbft_message(
+        identity,
+        "CHECKPOINT",
+        {
+            "membership_epoch": epoch,
+            "sequence": sequence,
+            "state_digest": digest,
+        },
+    )
+
+
+def test_record_remote_checkpoint_persists_and_replays(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "remote-checkpoint.sqlite3"
+    )
+    message = make_checkpoint(identities[1])
+
+    assert repository.record_checkpoint_message(message) is True
+    assert repository.record_checkpoint_message(message) is False
+
+    votes = storage.query(
+        "SELECT * FROM pbft_checkpoint_votes"
+    )
+    messages = storage.query(
+        "SELECT * FROM pbft_messages WHERE message_type = 'CHECKPOINT'"
+    )
+
+    assert len(votes) == 1
+    assert votes[0]["replica_id"] == "replica-2"
+    assert votes[0]["state_digest"] == "a" * 64
+    assert len(messages) == 1
+
+    storage.close()
+
+
+def test_record_remote_checkpoint_rejects_equivocation(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "remote-equivocation.sqlite3"
+    )
+    first = make_checkpoint(identities[1], digest="a" * 64)
+    conflicting = make_checkpoint(identities[1], digest="b" * 64)
+
+    assert repository.record_checkpoint_message(first) is True
+
+    with pytest.raises(PBFTCheckpointConflict):
+        repository.record_checkpoint_message(conflicting)
+
+    votes = storage.query(
+        "SELECT * FROM pbft_checkpoint_votes"
+    )
+    messages = storage.query(
+        "SELECT * FROM pbft_messages WHERE message_type = 'CHECKPOINT'"
+    )
+
+    assert len(votes) == 1
+    assert votes[0]["state_digest"] == "a" * 64
+    assert len(messages) == 1
+
+    storage.close()
+
+
+def test_record_remote_checkpoint_rejects_tampered_signature(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "remote-invalid-signature.sqlite3"
+    )
+    message = make_checkpoint(identities[1])
+    message["payload"]["state_digest"] = "b" * 64
+
+    with pytest.raises(PBFTIdentityMismatch):
+        repository.record_checkpoint_message(message)
+
+    assert storage.query("SELECT * FROM pbft_checkpoint_votes") == []
+    assert storage.query(
+        "SELECT * FROM pbft_messages WHERE message_type = 'CHECKPOINT'"
+    ) == []
+
+    storage.close()
+
+
+def test_remote_checkpoint_database_failure_rolls_back_vote(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "remote-checkpoint-rollback.sqlite3"
+    )
+    message = make_checkpoint(identities[1])
+
+    with storage.transaction() as conn:
+        conn.execute(
+            """
+            CREATE TRIGGER reject_remote_checkpoint_message
+            BEFORE INSERT ON pbft_messages
+            WHEN NEW.message_type = 'CHECKPOINT'
+            BEGIN
+                SELECT RAISE(ABORT, 'injected checkpoint failure');
+            END
+            """
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        repository.record_checkpoint_message(message)
+
+    assert storage.query("SELECT * FROM pbft_checkpoint_votes") == []
+    assert storage.query(
+        "SELECT * FROM pbft_messages WHERE message_type = 'CHECKPOINT'"
+    ) == []
+
+    with storage.transaction() as conn:
+        conn.execute(
+            "DROP TRIGGER reject_remote_checkpoint_message"
+        )
+
+    assert repository.record_checkpoint_message(message) is True
+    assert len(storage.query("SELECT * FROM pbft_checkpoint_votes")) == 1
+
+    storage.close()
+
+
+def test_checkpoint_stabilization_waits_for_three_replica_quorum(tmp_path):
+    storage, repository, identities = make_repository(
+        tmp_path / "checkpoint-insufficient-quorum.sqlite3"
+    )
+
+    _insert_executed_checkpoint_entry(
+        storage, repository, identities, 1
+    )
+    snapshot = repository.build_checkpoint_snapshot(1)
+    digest = repository.checkpoint_snapshot_digest(snapshot)
+
+    local = _make_local_checkpoint_message(
+        repository, identities[0], 1, digest
+    )
+    repository.record_local_checkpoint(local)
+
+    remote = make_checkpoint(
+        identities[1], sequence=1, digest=digest
+    )
+    repository.record_checkpoint_message(remote)
+
+    assert repository.stabilize_checkpoint(1, digest) is False
+
+    checkpoints = storage.query(
+        "SELECT * FROM pbft_checkpoints"
+    )
+    state = repository.get_state()
+
+    assert checkpoints == []
+    assert state["low_watermark"] == 0
+
+    storage.close()
+
+
+def test_checkpoint_stabilization_persists_certificate_and_advances_watermark(
+    tmp_path,
+):
+    storage, repository, identities = make_repository(
+        tmp_path / "checkpoint-stabilization.sqlite3"
+    )
+
+    _insert_executed_checkpoint_entry(
+        storage, repository, identities, 1
+    )
+    snapshot = repository.build_checkpoint_snapshot(1)
+    digest = repository.checkpoint_snapshot_digest(snapshot)
+
+    local = _make_local_checkpoint_message(
+        repository, identities[0], 1, digest
+    )
+    repository.record_local_checkpoint(local)
+
+    for identity in identities[1:3]:
+        message = make_checkpoint(
+            identity, sequence=1, digest=digest
+        )
+        assert repository.record_checkpoint_message(message) is True
+
+    assert repository.stabilize_checkpoint(1, digest) is True
+
+    checkpoints = storage.query(
+        "SELECT * FROM pbft_checkpoints"
+    )
+    state = repository.get_state()
+
+    assert len(checkpoints) == 1
+    assert checkpoints[0]["sequence_number"] == 1
+    assert checkpoints[0]["state_digest"] == digest
+    assert checkpoints[0]["stable"] == 1
+    assert checkpoints[0]["certificate_json"]
+
+    assert state["low_watermark"] == 1
+    assert state["high_watermark"] == 1001
+
+    # Repeating stabilization must be safe and idempotent.
+    assert repository.stabilize_checkpoint(1, digest) is True
+    assert len(storage.query(
+        "SELECT * FROM pbft_checkpoints"
+    )) == 1
+
+    storage.close()
+
+
+def test_checkpoint_stabilization_rolls_back_if_watermark_update_fails(
+    tmp_path,
+):
+    storage, repository, identities = make_repository(
+        tmp_path / "checkpoint-stabilization-rollback.sqlite3"
+    )
+
+    _insert_executed_checkpoint_entry(
+        storage, repository, identities, 1
+    )
+    snapshot = repository.build_checkpoint_snapshot(1)
+    digest = repository.checkpoint_snapshot_digest(snapshot)
+
+    local = _make_local_checkpoint_message(
+        repository, identities[0], 1, digest
+    )
+    repository.record_local_checkpoint(local)
+
+    for identity in identities[1:3]:
+        message = make_checkpoint(
+            identity, sequence=1, digest=digest
+        )
+        repository.record_checkpoint_message(message)
+
+    with storage.transaction() as conn:
+        conn.execute(
+            """
+            CREATE TRIGGER reject_checkpoint_watermark
+            BEFORE UPDATE OF low_watermark ON pbft_state
+            WHEN NEW.low_watermark > OLD.low_watermark
+            BEGIN
+                SELECT RAISE(ABORT, 'injected watermark failure');
+            END
+            """
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        repository.stabilize_checkpoint(1, digest)
+
+    # The checkpoint insertion must have rolled back with the state update.
+    assert storage.query(
+        "SELECT * FROM pbft_checkpoints"
+    ) == []
+
+    state = repository.get_state()
+    assert state["low_watermark"] == 0
+    assert state["high_watermark"] == 1000
+
+    with storage.transaction() as conn:
+        conn.execute("DROP TRIGGER reject_checkpoint_watermark")
+
+    assert repository.stabilize_checkpoint(1, digest) is True
+
+    assert len(storage.query(
+        "SELECT * FROM pbft_checkpoints"
+    )) == 1
+    assert repository.get_state()["low_watermark"] == 1
 
     storage.close()

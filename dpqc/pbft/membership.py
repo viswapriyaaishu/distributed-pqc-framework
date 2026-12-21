@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Mapping
 
 from dpqc.crypto import ALGORITHMS, get_provider
@@ -40,6 +41,33 @@ class ReplicaMember:
 
 class ReplicaMembership:
     """Immutable membership snapshot for one PBFT configuration epoch."""
+
+    __slots__ = (
+        "_epoch",
+        "_max_byzantine",
+        "_members",
+        "_by_id",
+        "_genesis_digest",
+        "_sealed",
+    )
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if getattr(self, "_sealed", False):
+            raise AttributeError("ReplicaMembership is immutable")
+        object.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if getattr(self, "_sealed", False):
+            raise AttributeError("ReplicaMembership is immutable")
+        object.__delattr__(self, name)
+
+    @property
+    def epoch(self) -> int:
+        return self._epoch
+
+    @property
+    def max_byzantine(self) -> int:
+        return self._max_byzantine
 
     def __init__(
         self,
@@ -123,12 +151,14 @@ class ReplicaMembership:
                     f"invalid port for {identity.replica_id}"
                 )
 
-        self.epoch = epoch
-        self.max_byzantine = max_byzantine
+        self._epoch = epoch
+        self._max_byzantine = max_byzantine
 
         # Stable ordering is essential for deterministic primary selection.
         self._members = tuple(sorted(members, key=lambda item: item.replica_id))
-        self._by_id = {member.replica_id: member for member in self._members}
+        self._by_id = MappingProxyType(
+            {member.replica_id: member for member in self._members}
+        )
 
         # The genesis digest binds this epoch to its cryptographic replica
         # identities. Network endpoints are intentionally excluded.
@@ -149,6 +179,9 @@ class ReplicaMembership:
         self._genesis_digest = hashlib.sha256(
             canonical_json(genesis_document)
         ).hexdigest()
+
+        # Seal only after every validated field has been initialized.
+        self._sealed = True
 
     @property
     def genesis_digest(self) -> str:

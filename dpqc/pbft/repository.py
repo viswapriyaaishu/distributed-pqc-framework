@@ -18,7 +18,10 @@ from .certificates import (
 from .membership import PBFTMembershipError, ReplicaMembership
 from .messages import (
     PBFTMessageType,
+    TransactionRequest,
+    no_op_request_digest,
     payload_for_message,
+    transaction_request_digest,
     validate_pbft_message,
 )
 from .storage import PBFTStorage
@@ -39,9 +42,16 @@ class PBFTStateRegression(PBFTRepositoryError):
 class PBFTLocalVoteConflict(PBFTRepositoryError):
     """Raised when this replica attempts conflicting votes in one slot."""
 
+class PBFTDuplicateClientRequest(PBFTRepositoryError):
+    """Raised when a client request has already been ordered."""
+
+
+
+class PBFTCheckpointConflict(PBFTRepositoryError):
+    """Raised when this replica attempts conflicting CHECKPOINT messages."""
 
 class PBFTViewChangeConflict(PBFTRepositoryError):
-    """Raised when this replica attempts conflicting VIEW-CHANGE messages."""
+    """Raised when a replica attempts conflicting VIEW-CHANGE messages."""
 
 class PBFTNewViewConflict(PBFTRepositoryError):
     """Raised when conflicting NEW-VIEW certificates target the same view."""
@@ -114,10 +124,11 @@ class PBFTRepository:
         return rows[0]
 
     def append_verified_message(self, message: Any) -> bool:
-        """Authenticate, validate and persist one signed replica message.
+        """Authenticate, validate and atomically persist one signed replica message.
 
-        Returns False only for an exact duplicate. Conflicting signed
-        messages from the same sender and slot remain separate evidence.
+        VIEW-CHANGE messages additionally acquire a durable per-replica,
+        per-target-view vote lock. Exact retransmissions are idempotent;
+        conflicting votes are rejected.
         """
         try:
             if hasattr(message, "model_dump"):
@@ -125,7 +136,9 @@ class PBFTRepository:
             elif isinstance(message, dict):
                 message_dict = dict(message)
             else:
-                raise PBFTRepositoryError("Message must be a dictionary or model.")
+                raise PBFTRepositoryError(
+                    "Message must be a dictionary or model."
+                )
 
             envelope = validate_pbft_message(message_dict)
 
@@ -179,9 +192,6 @@ class PBFTRepository:
                     f"VIEW-CHANGE semantic verification failed: {exc}"
                 ) from exc
 
-        # VIEW-CHANGE identifies its destination using new_view,
-        # whereas normal slot messages use view.
-        if message_type == PBFTMessageType.VIEW_CHANGE:
             view_number = payload["new_view"]
         else:
             view_number = payload.get("view")
@@ -197,6 +207,65 @@ class PBFTRepository:
         message_json = encoded.decode("utf-8")
 
         with self.storage.transaction() as conn:
+            if message_type == PBFTMessageType.VIEW_CHANGE:
+                target_view = payload["new_view"]
+                payload_digest = hashlib.sha256(
+                    canonical_json(payload)
+                ).hexdigest()
+
+                existing = conn.execute(
+                    """
+                    SELECT payload_digest, message_hash
+                    FROM pbft_view_change_votes
+                    WHERE replica_id = ?
+                      AND membership_epoch = ?
+                      AND target_view = ?
+                    """,
+                    (envelope.sender, epoch, target_view),
+                ).fetchone()
+
+                if existing is not None:
+                    if existing["payload_digest"] != payload_digest:
+                        raise PBFTViewChangeConflict(
+                            f"Replica {envelope.sender!r} already issued "
+                            f"a different VIEW-CHANGE for view {target_view}."
+                        )
+
+                    stored = conn.execute(
+                        """
+                        SELECT message_json
+                        FROM pbft_messages
+                        WHERE message_hash = ?
+                        """,
+                        (existing["message_hash"],),
+                    ).fetchone()
+
+                    if stored is None:
+                        raise PBFTRepositoryError(
+                            "Recorded VIEW-CHANGE vote has no "
+                            "corresponding persisted signed message."
+                        )
+
+                    return False
+
+                conn.execute(
+                    """
+                    INSERT INTO pbft_view_change_votes (
+                        replica_id, membership_epoch, target_view,
+                        message_hash, payload_digest, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        envelope.sender,
+                        epoch,
+                        target_view,
+                        message_hash,
+                        payload_digest,
+                        time.time(),
+                    ),
+                )
+
             cursor = conn.execute(
                 """
                 INSERT OR IGNORE INTO pbft_messages (
@@ -218,8 +287,269 @@ class PBFTRepository:
                     time.time(),
                 ),
             )
+
             return cursor.rowcount == 1
 
+    def record_pre_prepare(self, message: Any) -> dict:
+        """Atomically persist a primary proposal, its local vote and its slot."""
+        if hasattr(message, "model_dump"):
+            message_dict = message.model_dump(mode="json")
+        elif isinstance(message, dict):
+            message_dict = dict(message)
+        else:
+            raise PBFTRepositoryError(
+                "PRE-PREPARE must be a dictionary or model."
+            )
+
+        try:
+            envelope = validate_pbft_message(message_dict)
+
+            if envelope.type != PBFTMessageType.PRE_PREPARE.value:
+                raise PBFTRepositoryError("Expected a PRE-PREPARE message.")
+
+            payload = payload_for_message(
+                PBFTMessageType.PRE_PREPARE,
+                envelope.payload,
+            )
+        except Exception as exc:
+            if isinstance(exc, PBFTRepositoryError):
+                raise
+            raise PBFTRepositoryError(
+                f"PRE-PREPARE validation failed: {exc}"
+            ) from exc
+
+        if envelope.sender != self.replica_id:
+            raise PBFTIdentityMismatch(
+                "A local PRE-PREPARE must be signed by this replica."
+            )
+
+        try:
+            member = self.membership.get(envelope.sender)
+            primary = self.membership.primary_for_view(payload["view"])
+        except PBFTMembershipError as exc:
+            raise PBFTIdentityMismatch(
+                "PRE-PREPARE sender is absent from trusted membership."
+            ) from exc
+
+        if primary.identity.replica_id != self.replica_id:
+            raise PBFTIdentityMismatch(
+                "Only the designated primary may record a PRE-PREPARE."
+            )
+
+        if envelope.algorithm != member.algorithm:
+            raise PBFTIdentityMismatch(
+                "PRE-PREPARE authentication algorithm does not match membership."
+            )
+
+        if not verify_pbft_message(message_dict, member.identity):
+            raise PBFTIdentityMismatch(
+                "PRE-PREPARE signature verification failed."
+            )
+
+        epoch = payload["membership_epoch"]
+        view = payload["view"]
+        sequence = payload["sequence"]
+        digest = payload["request_digest"]
+        request = payload.get("request")
+        is_no_op = payload.get("no_op") is True
+
+        if epoch != self.membership_epoch:
+            raise PBFTIdentityMismatch(
+                "PRE-PREPARE membership epoch does not match the repository."
+            )
+
+        if is_no_op or request is None:
+            raise PBFTRepositoryError(
+                "This method accepts client requests, not no-op proposals."
+            )
+
+        request_json = canonical_json(request).decode("utf-8")
+        encoded = canonical_json(message_dict)
+        message_hash = hashlib.sha256(encoded).hexdigest()
+        message_json = encoded.decode("utf-8")
+        now = time.time()
+
+        with self.storage.transaction() as conn:
+            state = conn.execute(
+                "SELECT * FROM pbft_state WHERE singleton = 1"
+            ).fetchone()
+
+            if state is None:
+                raise PBFTRepositoryError("PBFT state row is missing.")
+
+            if view != state["current_view"]:
+                raise PBFTRepositoryError(
+                    "PRE-PREPARE view does not match the current local view."
+                )
+
+            if sequence != state["next_sequence"]:
+                raise PBFTRepositoryError(
+                    f"Expected sequence {state['next_sequence']}, "
+                    f"received {sequence}."
+                )
+
+            if sequence <= state["last_executed"]:
+                raise PBFTRepositoryError(
+                    "PRE-PREPARE sequence has already been executed."
+                )
+
+            existing_request = conn.execute(
+                """
+                SELECT request_digest, request_json
+                FROM pbft_requests
+                WHERE client_id = ? AND request_id = ?
+                """,
+                (request["client_id"], request["request_id"]),
+            ).fetchone()
+
+            if existing_request is not None:
+                if existing_request["request_digest"] != digest:
+                    raise PBFTLocalVoteConflict(
+                        "A client reused a request ID with different content."
+                    )
+
+                if existing_request["request_json"] != request_json:
+                    raise PBFTLocalVoteConflict(
+                        "Stored client request content conflicts with this proposal."
+                    )
+
+                raise PBFTDuplicateClientRequest(
+                    "This client request ID has already been ordered."
+                )
+
+            existing_slot = conn.execute(
+                """
+                SELECT request_digest
+                FROM pbft_slots
+                WHERE view_number = ? AND sequence_number = ?
+                """,
+                (view, sequence),
+            ).fetchone()
+
+            if existing_slot is not None:
+                raise PBFTLocalVoteConflict(
+                    "A PRE-PREPARE slot already exists for this view and sequence."
+                )
+
+            existing_vote = conn.execute(
+                """
+                SELECT request_digest
+                FROM pbft_local_votes
+                WHERE replica_id = ?
+                  AND membership_epoch = ?
+                  AND view_number = ?
+                  AND sequence_number = ?
+                  AND message_type = ?
+                """,
+                (
+                    self.replica_id,
+                    epoch,
+                    view,
+                    sequence,
+                    PBFTMessageType.PRE_PREPARE.value,
+                ),
+            ).fetchone()
+
+            if existing_vote is not None:
+                if existing_vote["request_digest"] != digest:
+                    raise PBFTLocalVoteConflict(
+                        "This replica already voted for a different "
+                        "PRE-PREPARE digest in this slot."
+                    )
+
+                raise PBFTRepositoryError(
+                    "A PRE-PREPARE vote exists without its corresponding "
+                    "proposal slot. Manual state repair is not permitted."
+                )
+
+            conn.execute(
+                """
+                INSERT INTO pbft_local_votes (
+                    replica_id, membership_epoch, view_number,
+                    sequence_number, message_type, request_digest,
+                    message_hash, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    self.replica_id,
+                    epoch,
+                    view,
+                    sequence,
+                    PBFTMessageType.PRE_PREPARE.value,
+                    digest,
+                    message_hash,
+                    now,
+                ),
+            )
+
+            conn.execute(
+                """
+                INSERT INTO pbft_messages (
+                    message_hash, message_type, sender,
+                    membership_epoch, view_number, sequence_number,
+                    request_digest, message_json, received_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    message_hash,
+                    PBFTMessageType.PRE_PREPARE.value,
+                    envelope.sender,
+                    epoch,
+                    view,
+                    sequence,
+                    digest,
+                    message_json,
+                    now,
+                ),
+            )
+
+            conn.execute(
+                """
+                INSERT INTO pbft_requests (
+                    client_id, request_id, request_digest,
+                    request_json, status, sequence_number,
+                    first_seen_at
+                )
+                VALUES (?, ?, ?, ?, 'ORDERED', ?, ?)
+                """,
+                (
+                    request["client_id"],
+                    request["request_id"],
+                    digest,
+                    request_json,
+                    sequence,
+                    now,
+                ),
+            )
+
+            conn.execute(
+                """
+                INSERT INTO pbft_slots (
+                    view_number, sequence_number, request_digest,
+                    pre_prepare_json, prepared, committed, executed
+                )
+                VALUES (?, ?, ?, ?, 0, 0, 0)
+                """,
+                (
+                    view,
+                    sequence,
+                    digest,
+                    message_json,
+                ),
+            )
+
+            conn.execute(
+                """
+                UPDATE pbft_state
+                SET next_sequence = ?
+                WHERE singleton = 1
+                """,
+                (sequence + 1,),
+            )
+
+        return message_dict
     def record_local_vote(self, message: Any) -> dict:
         """Atomically persist a local vote and its signed message.
 
@@ -340,6 +670,32 @@ class PBFTRepository:
                     )
 
                 return json.loads(stored["message_json"])
+
+            state = conn.execute(
+                """
+                SELECT current_view, low_watermark, high_watermark
+                FROM pbft_state
+                WHERE singleton = 1
+                """
+            ).fetchone()
+
+            if state is None:
+                raise PBFTRepositoryError("PBFT state row is missing.")
+
+            if view != state["current_view"]:
+                raise PBFTRepositoryError(
+                    "Cannot persist a new local vote outside the current view."
+                )
+
+            if sequence <= state["low_watermark"]:
+                raise PBFTRepositoryError(
+                    "Cannot persist a local vote at or below the low watermark."
+                )
+
+            if sequence > state["high_watermark"]:
+                raise PBFTRepositoryError(
+                    "Cannot persist a local vote above the high watermark."
+                )
 
             conn.execute(
                 """
@@ -483,6 +839,32 @@ class PBFTRepository:
                     "high_watermark must be greater than low_watermark"
                 )
 
+            # The low watermark may advance only to a locally stable,
+            # certificate-verified checkpoint.
+            if new_low > current["low_watermark"]:
+                checkpoint_row = conn.execute(
+                    """
+                    SELECT sequence_number, state_digest
+                    FROM pbft_checkpoints
+                    WHERE sequence_number = ?
+                    """,
+                    (new_low,),
+                ).fetchone()
+
+                if checkpoint_row is None:
+                    raise PBFTRepositoryError(
+                        "Low watermark can advance only to a locally "
+                        "persisted stable checkpoint."
+                    )
+
+                self._require_local_stable_checkpoint(
+                    conn,
+                    {
+                        "sequence": checkpoint_row["sequence_number"],
+                        "state_digest": checkpoint_row["state_digest"],
+                    },
+                )
+
             assignments = []
             values = []
 
@@ -590,6 +972,87 @@ class PBFTRepository:
             raise PBFTRepositoryError(
                 "Checkpoint is not locally persisted and stable: "
                 f"stored certificate verification failed: {exc}"
+            ) from exc
+
+    def get_latest_stable_checkpoint_certificate(self) -> dict:
+        """Return the latest locally stable and verifiable checkpoint."""
+        state = self.get_state()
+
+        rows = self.storage.query(
+            """
+            SELECT sequence_number, state_digest,
+                   certificate_json, stable
+            FROM pbft_checkpoints
+            WHERE stable = 1
+            ORDER BY sequence_number DESC
+            LIMIT 1
+            """
+        )
+
+        if not rows:
+            if state["last_executed"] != 0:
+                raise PBFTRepositoryError(
+                    "Executed history has no locally stable checkpoint."
+                )
+
+            genesis = {
+                "membership_epoch": self.membership_epoch,
+                "sequence": 0,
+                "state_digest": self.membership.genesis_digest,
+                "checkpoint_messages": [],
+            }
+
+            if not verify_checkpoint_certificate(genesis, self.membership):
+                raise PBFTRepositoryError(
+                    "Trusted genesis checkpoint verification failed."
+                )
+
+            return genesis
+
+        row = rows[0]
+
+        if not row["certificate_json"]:
+            raise PBFTRepositoryError(
+                "Latest stable checkpoint has no persisted certificate."
+            )
+
+        checkpoint = {
+            "sequence": row["sequence_number"],
+            "state_digest": row["state_digest"],
+        }
+
+        try:
+            with self.storage.transaction() as conn:
+                self._require_local_stable_checkpoint(conn, checkpoint)
+
+                certificate = json.loads(row["certificate_json"])
+
+                snapshot = self.build_checkpoint_snapshot(
+                    row["sequence_number"]
+                )
+                expected_digest = self.checkpoint_snapshot_digest(snapshot)
+
+                if expected_digest != row["state_digest"]:
+                    raise PBFTRepositoryError(
+                        "Latest stable checkpoint does not match "
+                        "the local executed snapshot."
+                    )
+
+                if not verify_checkpoint_certificate(
+                    certificate,
+                    self.membership,
+                ):
+                    raise PBFTRepositoryError(
+                        "Latest stable checkpoint certificate is invalid."
+                    )
+
+                return certificate
+
+        except PBFTRepositoryError:
+            raise
+        except Exception as exc:
+            raise PBFTRepositoryError(
+                f"Could not verify latest stable checkpoint: {exc}"
             ) from exc
 
     def record_local_view_change(self, message: Any) -> dict:
@@ -1380,3 +1843,830 @@ class PBFTRepository:
             ) from exc
 
         return message
+
+    def build_checkpoint_snapshot(self, sequence: int) -> dict:
+        """Build a deterministic snapshot of locally executed PBFT history."""
+        if (
+            isinstance(sequence, bool)
+            or not isinstance(sequence, int)
+            or sequence < 1
+        ):
+            raise ValueError("sequence must be a positive integer.")
+
+        state = self.get_state()
+
+        if sequence > state["last_executed"]:
+            raise PBFTRepositoryError(
+                "Cannot checkpoint beyond the locally executed sequence."
+            )
+
+        rows = self.storage.query(
+            """
+            SELECT view_number, sequence_number, request_digest,
+                   pre_prepare_json, committed, executed
+            FROM pbft_slots
+            WHERE sequence_number <= ?
+              AND executed = 1
+            ORDER BY sequence_number, view_number
+            """,
+            (sequence,),
+        )
+
+        by_sequence = {}
+
+        for row in rows:
+            slot_sequence = row["sequence_number"]
+
+            if slot_sequence in by_sequence:
+                raise PBFTRepositoryError(
+                    f"Multiple executed slots exist for sequence {slot_sequence}."
+                )
+
+            by_sequence[slot_sequence] = row
+
+        if set(by_sequence) != set(range(1, sequence + 1)):
+            raise PBFTRepositoryError(
+                "Executed history contains missing or unexpected sequences."
+            )
+
+        entries = []
+
+        for slot_sequence in range(1, sequence + 1):
+            slot = by_sequence[slot_sequence]
+
+            if not slot["committed"] or not slot["executed"]:
+                raise PBFTRepositoryError(
+                    f"Sequence {slot_sequence} is not committed and executed."
+                )
+
+            try:
+                pre_prepare = json.loads(slot["pre_prepare_json"])
+                envelope = validate_pbft_message(pre_prepare)
+
+                if envelope.type != PBFTMessageType.PRE_PREPARE.value:
+                    raise PBFTRepositoryError(
+                        "Executed slot does not contain a PRE-PREPARE."
+                    )
+
+                payload = payload_for_message(
+                    PBFTMessageType.PRE_PREPARE,
+                    envelope.payload,
+                )
+
+                view = payload["view"]
+
+                if (
+                    payload["membership_epoch"] != self.membership_epoch
+                    or payload["sequence"] != slot_sequence
+                    or payload["view"] != slot["view_number"]
+                    or payload["request_digest"] != slot["request_digest"]
+                ):
+                    raise PBFTRepositoryError(
+                        "Executed PRE-PREPARE metadata is inconsistent."
+                    )
+
+                primary = self.membership.primary_for_view(view)
+
+                if envelope.sender != primary.identity.replica_id:
+                    raise PBFTRepositoryError(
+                        "Executed PRE-PREPARE was not signed by its view primary."
+                    )
+
+                member = self.membership.get(envelope.sender)
+
+                if (
+                    envelope.algorithm != member.algorithm
+                    or not verify_pbft_message(pre_prepare, member.identity)
+                ):
+                    raise PBFTRepositoryError(
+                        "Executed PRE-PREPARE signature verification failed."
+                    )
+
+                request_data = payload.get("request")
+                is_no_op = payload.get("no_op") is True
+
+                if is_no_op:
+                    if request_data is not None:
+                        raise PBFTRepositoryError(
+                            "No-op PRE-PREPARE unexpectedly contains a request."
+                        )
+
+                    expected_digest = no_op_request_digest(
+                        self.membership_epoch,
+                        slot_sequence,
+                    )
+
+                    if expected_digest != slot["request_digest"]:
+                        raise PBFTRepositoryError(
+                            "Executed no-op digest is inconsistent."
+                        )
+
+                    entries.append(
+                        {
+                            "sequence": slot_sequence,
+                            "request_digest": slot["request_digest"],
+                            "kind": "NO-OP",
+                            "result": "NO-OP",
+                        }
+                    )
+                    continue
+
+                if request_data is None:
+                    raise PBFTRepositoryError(
+                        "Executed PRE-PREPARE contains neither a request nor a no-op."
+                    )
+
+                request = TransactionRequest.model_validate(request_data)
+                expected_digest = transaction_request_digest(request)
+
+                if expected_digest != slot["request_digest"]:
+                    raise PBFTRepositoryError(
+                        "Executed transaction request digest is inconsistent."
+                    )
+
+                request_rows = self.storage.query(
+                    """
+                    SELECT request_digest, request_json, sequence_number,
+                           status, result_json
+                    FROM pbft_requests
+                    WHERE client_id = ? AND request_id = ?
+                    """,
+                    (request.client_id, request.request_id),
+                )
+
+                if len(request_rows) != 1:
+                    raise PBFTRepositoryError(
+                        "Executed sequence must have exactly one matching client request."
+                    )
+
+                stored_request = request_rows[0]
+                expected_request_json = canonical_json(
+                    request.model_dump(mode="json")
+                ).decode("utf-8")
+
+                if (
+                    stored_request["request_digest"] != expected_digest
+                    or stored_request["request_json"] != expected_request_json
+                    or stored_request["sequence_number"] != slot_sequence
+                    or stored_request["status"] != "EXECUTED"
+                    or not stored_request["result_json"]
+                ):
+                    raise PBFTRepositoryError(
+                        "Persisted execution record conflicts with its PRE-PREPARE."
+                    )
+
+                result_data = json.loads(stored_request["result_json"])
+
+                if (
+                    not isinstance(result_data, dict)
+                    or set(result_data) != {"result"}
+                    or result_data["result"] not in {"ACCEPTED", "REJECTED"}
+                ):
+                    raise PBFTRepositoryError(
+                        "Persisted transaction execution result is invalid."
+                    )
+
+                entries.append(
+                    {
+                        "sequence": slot_sequence,
+                        "request_digest": expected_digest,
+                        "kind": "TRANSACTION",
+                        "client_id": request.client_id,
+                        "request_id": request.request_id,
+                        "result": result_data["result"],
+                    }
+                )
+
+            except PBFTRepositoryError:
+                raise
+            except Exception as exc:
+                raise PBFTRepositoryError(
+                    f"Checkpoint history validation failed at sequence "
+                    f"{slot_sequence}: {exc}"
+                ) from exc
+
+        return {
+            "protocol": "DPQC-PBFT-CHECKPOINT-V1",
+            "membership_epoch": self.membership_epoch,
+            "sequence": sequence,
+            "entries": entries,
+        }
+
+    @staticmethod
+    def checkpoint_snapshot_digest(snapshot: dict) -> str:
+        """Calculate the SHA-256 digest of a canonical checkpoint snapshot."""
+        return hashlib.sha256(canonical_json(snapshot)).hexdigest()
+
+    def record_local_checkpoint(self, message: Any) -> dict:
+        """Atomically persist one locally signed checkpoint per sequence."""
+        if hasattr(message, "model_dump"):
+            message_dict = message.model_dump(mode="json")
+        elif isinstance(message, dict):
+            message_dict = dict(message)
+        else:
+            raise PBFTRepositoryError(
+                "Local CHECKPOINT must be a dictionary or model."
+            )
+
+        try:
+            envelope = validate_pbft_message(message_dict)
+
+            if envelope.type != PBFTMessageType.CHECKPOINT.value:
+                raise PBFTRepositoryError("Expected a CHECKPOINT message.")
+
+            payload = payload_for_message(
+                PBFTMessageType.CHECKPOINT,
+                envelope.payload,
+            )
+        except Exception as exc:
+            if isinstance(exc, PBFTRepositoryError):
+                raise
+            raise PBFTRepositoryError(
+                f"Local CHECKPOINT validation failed: {exc}"
+            ) from exc
+
+        if envelope.sender != self.replica_id:
+            raise PBFTIdentityMismatch(
+                "A local CHECKPOINT must be signed by this replica."
+            )
+
+        try:
+            member = self.membership.get(envelope.sender)
+        except PBFTMembershipError as exc:
+            raise PBFTIdentityMismatch(
+                "Local replica is absent from trusted membership."
+            ) from exc
+
+        if envelope.algorithm != member.algorithm:
+            raise PBFTIdentityMismatch(
+                "Local CHECKPOINT algorithm does not match membership."
+            )
+
+        if not verify_pbft_message(message_dict, member.identity):
+            raise PBFTIdentityMismatch(
+                "Local CHECKPOINT signature verification failed."
+            )
+
+        epoch = payload["membership_epoch"]
+        sequence = payload["sequence"]
+        state_digest = payload["state_digest"]
+
+        if epoch != self.membership_epoch:
+            raise PBFTIdentityMismatch(
+                "Local CHECKPOINT membership epoch does not match."
+            )
+
+        encoded = canonical_json(message_dict)
+        message_hash = hashlib.sha256(encoded).hexdigest()
+        message_json = encoded.decode("utf-8")
+
+        with self.storage.transaction() as conn:
+            state = conn.execute(
+                """
+                SELECT membership_epoch, low_watermark,
+                       high_watermark, last_executed
+                FROM pbft_state
+                WHERE singleton = 1
+                """
+            ).fetchone()
+
+            if state is None:
+                raise PBFTRepositoryError("PBFT state row is missing.")
+
+            if state["membership_epoch"] != epoch:
+                raise PBFTIdentityMismatch(
+                    "Stored PBFT state has a different membership epoch."
+                )
+
+            if state["last_executed"] < sequence:
+                raise PBFTRepositoryError(
+                    "Cannot checkpoint a sequence not executed locally."
+                )
+
+            existing = conn.execute(
+                """
+                SELECT state_digest, message_hash
+                FROM pbft_checkpoint_votes
+                WHERE replica_id = ?
+                  AND membership_epoch = ?
+                  AND sequence_number = ?
+                """,
+                (self.replica_id, epoch, sequence),
+            ).fetchone()
+
+            if existing is not None:
+                if existing["state_digest"] != state_digest:
+                    raise PBFTCheckpointConflict(
+                        "This replica already checkpointed a different "
+                        f"digest for sequence {sequence}."
+                    )
+
+                stored = conn.execute(
+                    """
+                    SELECT message_json
+                    FROM pbft_messages
+                    WHERE message_hash = ?
+                    """,
+                    (existing["message_hash"],),
+                ).fetchone()
+
+                if stored is None:
+                    raise PBFTRepositoryError(
+                        "Recorded CHECKPOINT has no persisted signed message."
+                    )
+
+                stored_message = json.loads(stored["message_json"])
+                stored_hash = hashlib.sha256(
+                    canonical_json(stored_message)
+                ).hexdigest()
+
+                if stored_hash != existing["message_hash"]:
+                    raise PBFTRepositoryError(
+                        "Persisted CHECKPOINT message hash is inconsistent."
+                    )
+
+                return stored_message
+
+            # Independently rebuild the executed state snapshot only
+            # after checking whether this replica has already voted.
+            snapshot = self.build_checkpoint_snapshot(sequence)
+            expected_digest = self.checkpoint_snapshot_digest(snapshot)
+
+            if state_digest != expected_digest:
+                raise PBFTRepositoryError(
+                    "CHECKPOINT digest does not match the local executed snapshot."
+                )
+
+            if sequence <= state["low_watermark"]:
+                raise PBFTRepositoryError(
+                    "Cannot issue a new CHECKPOINT at or below the low watermark."
+                )
+
+            if sequence > state["high_watermark"]:
+                raise PBFTRepositoryError(
+                    "Cannot issue a CHECKPOINT above the high watermark."
+                )
+
+            conn.execute(
+                """
+                INSERT INTO pbft_checkpoint_votes (
+                    replica_id, membership_epoch, sequence_number,
+                    state_digest, message_hash, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    self.replica_id,
+                    epoch,
+                    sequence,
+                    state_digest,
+                    message_hash,
+                    time.time(),
+                ),
+            )
+
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO pbft_messages (
+                    message_hash, message_type, sender,
+                    membership_epoch, view_number, sequence_number,
+                    request_digest, message_json, received_at
+                )
+                VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)
+                """,
+                (
+                    message_hash,
+                    envelope.type,
+                    envelope.sender,
+                    epoch,
+                    sequence,
+                    state_digest,
+                    message_json,
+                    time.time(),
+                ),
+            )
+
+            return json.loads(message_json)
+
+    def record_checkpoint_message(self, message: Any) -> bool:
+        """Authenticate and atomically persist one remote checkpoint vote."""
+        if hasattr(message, "model_dump"):
+            message_dict = message.model_dump(mode="json")
+        elif isinstance(message, dict):
+            message_dict = dict(message)
+        else:
+            raise PBFTRepositoryError(
+                "Remote CHECKPOINT must be a dictionary or model."
+            )
+
+        try:
+            envelope = validate_pbft_message(message_dict)
+            if envelope.type != PBFTMessageType.CHECKPOINT.value:
+                raise PBFTRepositoryError("Expected a CHECKPOINT message.")
+
+            payload = payload_for_message(
+                PBFTMessageType.CHECKPOINT,
+                envelope.payload,
+            )
+        except Exception as exc:
+            if isinstance(exc, PBFTRepositoryError):
+                raise
+            raise PBFTRepositoryError(
+                f"Remote CHECKPOINT validation failed: {exc}"
+            ) from exc
+
+        if envelope.sender == self.replica_id:
+            raise PBFTIdentityMismatch(
+                "Use record_local_checkpoint() for the local replica."
+            )
+
+        try:
+            member = self.membership.get(envelope.sender)
+        except PBFTMembershipError as exc:
+            raise PBFTIdentityMismatch(
+                "Remote CHECKPOINT sender is not in trusted membership."
+            ) from exc
+
+        if envelope.algorithm != member.algorithm:
+            raise PBFTIdentityMismatch(
+                "Remote CHECKPOINT algorithm does not match membership."
+            )
+
+        if not verify_pbft_message(message_dict, member.identity):
+            raise PBFTIdentityMismatch(
+                "Remote CHECKPOINT signature verification failed."
+            )
+
+        epoch = payload["membership_epoch"]
+        sequence = payload["sequence"]
+        state_digest = payload["state_digest"]
+
+        if epoch != self.membership_epoch:
+            raise PBFTIdentityMismatch(
+                "Remote CHECKPOINT membership epoch does not match."
+            )
+
+        encoded = canonical_json(message_dict)
+        message_hash = hashlib.sha256(encoded).hexdigest()
+        message_json = encoded.decode("utf-8")
+
+        with self.storage.transaction() as conn:
+            state = conn.execute(
+                """
+                SELECT membership_epoch, low_watermark, high_watermark
+                FROM pbft_state
+                WHERE singleton = 1
+                """
+            ).fetchone()
+
+            if state is None:
+                raise PBFTRepositoryError("PBFT state row is missing.")
+
+            if state["membership_epoch"] != epoch:
+                raise PBFTIdentityMismatch(
+                    "Stored PBFT state has a different membership epoch."
+                )
+
+            existing = conn.execute(
+                """
+                SELECT state_digest, message_hash
+                FROM pbft_checkpoint_votes
+                WHERE replica_id = ?
+                  AND membership_epoch = ?
+                  AND sequence_number = ?
+                """,
+                (envelope.sender, epoch, sequence),
+            ).fetchone()
+
+            if existing is not None:
+                if existing["state_digest"] != state_digest:
+                    raise PBFTCheckpointConflict(
+                        "Remote replica already checkpointed a different "
+                        f"digest for sequence {sequence}."
+                    )
+
+                stored = conn.execute(
+                    """
+                    SELECT message_json
+                    FROM pbft_messages
+                    WHERE message_hash = ?
+                    """,
+                    (existing["message_hash"],),
+                ).fetchone()
+
+                if stored is None:
+                    raise PBFTRepositoryError(
+                        "Recorded remote CHECKPOINT has no persisted message."
+                    )
+
+                stored_message = json.loads(stored["message_json"])
+                stored_hash = hashlib.sha256(
+                    canonical_json(stored_message)
+                ).hexdigest()
+
+                if stored_hash != existing["message_hash"]:
+                    raise PBFTRepositoryError(
+                        "Persisted remote CHECKPOINT hash is inconsistent."
+                    )
+
+                return False
+
+            if sequence <= state["low_watermark"]:
+                raise PBFTRepositoryError(
+                    "Cannot record a new CHECKPOINT at or below the low watermark."
+                )
+
+            if sequence > state["high_watermark"]:
+                raise PBFTRepositoryError(
+                    "Remote CHECKPOINT exceeds the high watermark."
+                )
+
+            conn.execute(
+                """
+                INSERT INTO pbft_checkpoint_votes (
+                    replica_id, membership_epoch, sequence_number,
+                    state_digest, message_hash, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    envelope.sender,
+                    epoch,
+                    sequence,
+                    state_digest,
+                    message_hash,
+                    time.time(),
+                ),
+            )
+
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO pbft_messages (
+                    message_hash, message_type, sender,
+                    membership_epoch, view_number, sequence_number,
+                    request_digest, message_json, received_at
+                )
+                VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)
+                """,
+                (
+                    message_hash,
+                    envelope.type,
+                    envelope.sender,
+                    epoch,
+                    sequence,
+                    state_digest,
+                    message_json,
+                    time.time(),
+                ),
+            )
+
+            return True
+
+    def stabilize_checkpoint(
+        self,
+        sequence: int,
+        state_digest: str,
+    ) -> bool:
+        """Persist a stable checkpoint after certificate and local-state verification.
+
+        Returns False when quorum is incomplete or local execution has not
+        reached the checkpoint. Raises on conflicting or invalid evidence.
+        """
+        if (
+            isinstance(sequence, bool)
+            or not isinstance(sequence, int)
+            or sequence < 1
+        ):
+            raise ValueError("sequence must be a positive integer.")
+
+        # Reuse the strict CHECKPOINT payload schema for digest validation.
+        payload = payload_for_message(
+            PBFTMessageType.CHECKPOINT,
+            {
+                "membership_epoch": self.membership_epoch,
+                "sequence": sequence,
+                "state_digest": state_digest,
+            },
+        )
+
+        state_digest = payload["state_digest"]
+
+        with self.storage.transaction() as conn:
+            state = conn.execute(
+                """
+                SELECT membership_epoch, low_watermark,
+                       high_watermark, last_executed
+                FROM pbft_state
+                WHERE singleton = 1
+                """
+            ).fetchone()
+
+            if state is None:
+                raise PBFTRepositoryError("PBFT state row is missing.")
+
+            if state["membership_epoch"] != self.membership_epoch:
+                raise PBFTIdentityMismatch(
+                    "Stored PBFT state has a different membership epoch."
+                )
+
+            existing = conn.execute(
+                """
+                SELECT sequence_number, state_digest,
+                       certificate_json, stable
+                FROM pbft_checkpoints
+                WHERE sequence_number = ?
+                """,
+                (sequence,),
+            ).fetchone()
+
+            if existing is not None:
+                if existing["state_digest"] != state_digest:
+                    raise PBFTCheckpointConflict(
+                        f"A different checkpoint digest is already stored "
+                        f"for sequence {sequence}."
+                    )
+
+                if existing["stable"] == 1:
+                    self._require_local_stable_checkpoint(
+                        conn,
+                        {
+                            "sequence": sequence,
+                            "state_digest": state_digest,
+                        },
+                    )
+                    snapshot = self.build_checkpoint_snapshot(sequence)
+                    if self.checkpoint_snapshot_digest(snapshot) != state_digest:
+                        raise PBFTRepositoryError(
+                            "Stable checkpoint no longer matches local execution."
+                        )
+                    return True
+
+            if sequence <= state["low_watermark"]:
+                raise PBFTRepositoryError(
+                    "Checkpoint is at or below the current low watermark."
+                )
+
+            if sequence > state["high_watermark"]:
+                raise PBFTRepositoryError(
+                    "Checkpoint exceeds the current high watermark."
+                )
+
+            if state["last_executed"] < sequence:
+                return False
+
+            # Rebuild the local execution history inside the transaction.
+            # The certificate alone must never authorize an unknown local state.
+            snapshot = self.build_checkpoint_snapshot(sequence)
+            local_digest = self.checkpoint_snapshot_digest(snapshot)
+
+            if local_digest != state_digest:
+                raise PBFTRepositoryError(
+                    "Certified CHECKPOINT digest does not match "
+                    "the local executed snapshot."
+                )
+
+            vote_rows = conn.execute(
+                """
+                SELECT replica_id, state_digest, message_hash
+                FROM pbft_checkpoint_votes
+                WHERE membership_epoch = ?
+                  AND sequence_number = ?
+                  AND state_digest = ?
+                ORDER BY replica_id
+                """,
+                (
+                    self.membership_epoch,
+                    sequence,
+                    state_digest,
+                ),
+            ).fetchall()
+
+            required = self.membership.commit_message_count
+
+            if len(vote_rows) < required:
+                return False
+
+            checkpoint_messages = []
+            seen_replicas = set()
+
+            for vote in vote_rows:
+                replica_id = vote["replica_id"]
+
+                if replica_id in seen_replicas:
+                    raise PBFTRepositoryError(
+                        "Duplicate replica found in checkpoint vote ledger."
+                    )
+                seen_replicas.add(replica_id)
+
+                stored = conn.execute(
+                    """
+                    SELECT message_type, sender, message_json
+                    FROM pbft_messages
+                    WHERE message_hash = ?
+                    """,
+                    (vote["message_hash"],),
+                ).fetchone()
+
+                if stored is None:
+                    raise PBFTRepositoryError(
+                        "Checkpoint vote has no persisted signed message."
+                    )
+
+                if (
+                    stored["message_type"] != PBFTMessageType.CHECKPOINT.value
+                    or stored["sender"] != replica_id
+                ):
+                    raise PBFTRepositoryError(
+                        "Checkpoint vote ledger and message log disagree."
+                    )
+
+                message = json.loads(stored["message_json"])
+                actual_hash = hashlib.sha256(
+                    canonical_json(message)
+                ).hexdigest()
+
+                if actual_hash != vote["message_hash"]:
+                    raise PBFTRepositoryError(
+                        "Persisted checkpoint message hash is inconsistent."
+                    )
+
+                envelope = validate_pbft_message(message)
+
+                if (
+                    envelope.type != PBFTMessageType.CHECKPOINT.value
+                    or envelope.sender != replica_id
+                    or envelope.payload["membership_epoch"] != self.membership_epoch
+                    or envelope.payload["sequence"] != sequence
+                    or envelope.payload["state_digest"] != state_digest
+                ):
+                    raise PBFTRepositoryError(
+                        "Persisted checkpoint message does not match its vote."
+                    )
+
+                checkpoint_messages.append(message)
+
+            certificate = {
+                "membership_epoch": self.membership_epoch,
+                "sequence": sequence,
+                "state_digest": state_digest,
+                "checkpoint_messages": checkpoint_messages,
+            }
+
+            if not verify_checkpoint_certificate(
+                certificate,
+                self.membership,
+            ):
+                raise PBFTRepositoryError(
+                    "Checkpoint certificate verification failed."
+                )
+
+            certificate_json = canonical_json(certificate).decode("utf-8")
+
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO pbft_checkpoints (
+                        sequence_number, state_digest,
+                        certificate_json, stable, created_at
+                    )
+                    VALUES (?, ?, ?, 1, ?)
+                    """,
+                    (
+                        sequence,
+                        state_digest,
+                        certificate_json,
+                        time.time(),
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE pbft_checkpoints
+                    SET certificate_json = ?, stable = 1
+                    WHERE sequence_number = ?
+                      AND state_digest = ?
+                    """,
+                    (
+                        certificate_json,
+                        sequence,
+                        state_digest,
+                    ),
+                )
+
+            # Preserve the configured watermark window width.
+            new_high = (
+                state["high_watermark"]
+                + sequence
+                - state["low_watermark"]
+            )
+
+            conn.execute(
+                """
+                UPDATE pbft_state
+                SET low_watermark = ?, high_watermark = ?
+                WHERE singleton = 1
+                """,
+                (sequence, new_high),
+            )
+
+            return True

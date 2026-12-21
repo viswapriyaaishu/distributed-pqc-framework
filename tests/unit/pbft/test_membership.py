@@ -169,3 +169,40 @@ def test_genesis_digest_excludes_transport_endpoints():
     )
 
     assert original.genesis_digest == updated.genesis_digest
+
+def test_membership_configuration_is_immutable():
+    membership = ReplicaMembership(
+        make_members(),
+        epoch=1,
+        max_byzantine=1,
+    )
+
+    with pytest.raises(AttributeError):
+        membership.epoch = 2
+
+    with pytest.raises(AttributeError):
+        membership.max_byzantine = 2
+
+    with pytest.raises(AttributeError):
+        membership.genesis_digest = "0" * 64
+
+    with pytest.raises(AttributeError):
+        membership._members = ()
+
+    with pytest.raises(AttributeError):
+        membership._epoch = 2
+
+    with pytest.raises(AttributeError):
+        del membership._epoch
+
+    with pytest.raises(AttributeError):
+        membership.unexpected_attribute = True
+
+
+def test_membership_lookup_mapping_is_immutable():
+    membership = ReplicaMembership(make_members())
+
+    with pytest.raises(TypeError):
+        membership._by_id["fake-replica"] = membership.replicas[0]
+
+    assert len(membership.replica_ids) == 4

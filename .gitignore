@@ -47,3 +47,10 @@ results/final_evidence/exports/
 # Keep raw suite and machine-specific microbenchmark data local
 results/suites/
 results/phase2_microbench/
+
+
+# Local PBFT replica identities and private configuration
+.local-pbft/
+pbft-local/
+**/replica-identity.json
+**/replica-identity-*.json

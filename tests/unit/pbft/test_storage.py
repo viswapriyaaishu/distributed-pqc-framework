@@ -116,3 +116,23 @@ def test_storage_rejects_duplicate_singleton_state(tmp_path):
     assert rows == [{"replica_id": "replica-1"}]
 
     storage.close()
+
+def test_transaction_rolls_back_on_keyboard_interrupt(tmp_path):
+    db_path = tmp_path / "replica.sqlite3"
+    storage = PBFTStorage(db_path)
+
+    with pytest.raises(KeyboardInterrupt):
+        with storage.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO pbft_state (
+                    singleton, replica_id, membership_epoch
+                )
+                VALUES (1, 'replica-1', 1)
+                """
+            )
+            raise KeyboardInterrupt()
+
+    assert storage.query("SELECT * FROM pbft_state") == []
+
+    storage.close()

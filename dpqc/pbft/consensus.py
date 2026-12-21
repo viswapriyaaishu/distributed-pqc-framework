@@ -23,12 +23,19 @@ from .messages import (
     PBFTMessageType,
     TransactionRequest,
     payload_for_message,
+    no_op_request_digest,
     transaction_request_digest,
     validate_pbft_message,
 )
+from .certificates import (
+    verify_new_view_message,
+    verify_prepared_certificate,
+)
 from .membership import ReplicaMembership
 from .repository import (
+    PBFTDuplicateClientRequest,
     PBFTIdentityMismatch,
+    PBFTLocalVoteConflict,
     PBFTRepository,
     PBFTRepositoryError,
 )
@@ -444,16 +451,15 @@ class PBFTConsensus:
         if len(backup_senders) < self.membership.prepare_message_count:
             return []
 
-# A backup must include its own PREPARE in its prepared certificate.
-# The primary is the exception because it does not send PREPARE.
+        # A backup must include its own PREPARE in its prepared certificate.
+        # The primary is the exception because it does not send PREPARE.
         primary_id = self.membership.primary_for_view(view).replica_id
 
         if (
-    self.replica_id != primary_id
-    and self.replica_id not in backup_senders
-):
+            self.replica_id != primary_id
+            and self.replica_id not in backup_senders
+        ):
             return []
-
         self._mark_prepared(view, sequence, digest)
 
         commit_message = self._signed_message(
@@ -487,9 +493,9 @@ class PBFTConsensus:
         )
 
         if (
-    len(commit_senders) < self.membership.commit_message_count
-    or self.replica_id not in commit_senders
-):
+            len(commit_senders) < self.membership.commit_message_count
+            or self.replica_id not in commit_senders
+        ):
             return False
 
         self._mark_committed(view, sequence, digest)
@@ -526,12 +532,23 @@ class PBFTConsensus:
             "request": request_model.model_dump(mode="json"),
         }
 
-        message = self._signed_message(
+        validated_payload = payload_for_message(
             PBFTMessageType.PRE_PREPARE,
             payload,
         )
 
-        self._store_pre_prepare(message, payload)
+        message = sign_pbft_message(
+            self.identity,
+            PBFTMessageType.PRE_PREPARE.value,
+            validated_payload,
+        )
+
+        try:
+            message = self.repository.record_pre_prepare(message)
+        except PBFTDuplicateClientRequest as exc:
+            raise PBFTProtocolViolation(str(exc)) from exc
+        except PBFTLocalVoteConflict as exc:
+            raise PBFTSafetyViolation(str(exc)) from exc
 
         outgoing: list[dict[str, Any]] = [message]
 
@@ -595,6 +612,20 @@ class PBFTConsensus:
         # This performs certificate verification and atomic installation.
         self.repository.accept_new_view(message)
 
+        # An already accepted certificate may be replayed after the
+        # replica has advanced to a later view. Preserve idempotent
+        # acceptance, but never generate fresh votes for an old view.
+        state = self._state()
+
+        if view < state["current_view"]:
+            return PBFTTransition(
+                accepted=True,
+                phase="NEW-VIEW",
+                outgoing=[],
+                duplicate=True,
+                reason="Previously accepted NEW-VIEW belongs to an older view.",
+            )
+
         primary_id = self.membership.primary_for_view(view).replica_id
         outgoing: list[dict[str, Any]] = []
 
@@ -648,6 +679,492 @@ class PBFTConsensus:
         )
 
 
+    def initiate_view_change(self, target_view: int) -> PBFTTransition:
+        """Create and durably persist this replica's VIEW-CHANGE vote.
+
+        The message includes the latest locally stable checkpoint and
+        verified prepared certificates above that checkpoint. It is
+        returned for transport; this method does not send network traffic.
+        """
+        if (
+            isinstance(target_view, bool)
+            or not isinstance(target_view, int)
+            or target_view < 1
+        ):
+            raise ValueError("target_view must be a positive integer.")
+
+        state = self._state()
+
+        if target_view <= state["current_view"]:
+            raise PBFTProtocolViolation(
+                "Target view must be greater than the current view."
+            )
+
+        checkpoint = (
+            self.repository.get_latest_stable_checkpoint_certificate()
+        )
+        checkpoint_sequence = checkpoint["sequence"]
+
+        rows = self.storage.query(
+            """
+            SELECT view_number, sequence_number, request_digest,
+                   pre_prepare_json
+            FROM pbft_slots
+            WHERE prepared = 1
+              AND sequence_number > ?
+            ORDER BY sequence_number ASC, view_number ASC
+            """,
+            (checkpoint_sequence,),
+        )
+
+        # Retain the highest prepared view for each sequence.
+        selected_slots = {}
+
+        for row in rows:
+            sequence = row["sequence_number"]
+            view = row["view_number"]
+            digest = row["request_digest"]
+
+            if view >= target_view:
+                raise PBFTSafetyViolation(
+                    "A prepared slot belongs to the target view or a later view."
+                )
+
+            existing = selected_slots.get(sequence)
+
+            if existing is not None and existing["request_digest"] != digest:
+                raise PBFTSafetyViolation(
+                    "Conflicting prepared digests exist for one sequence."
+                )
+
+            if existing is None or view > existing["view_number"]:
+                selected_slots[sequence] = row
+
+        prepared_certificates = []
+
+        for sequence in sorted(selected_slots):
+            slot = selected_slots[sequence]
+            view = slot["view_number"]
+            digest = slot["request_digest"]
+
+            try:
+                pre_prepare = json.loads(slot["pre_prepare_json"])
+            except Exception as exc:
+                raise PBFTSafetyViolation(
+                    f"Prepared sequence {sequence} has invalid PRE-PREPARE data."
+                ) from exc
+
+            primary_id = self.membership.primary_for_view(view).identity.replica_id
+            prepare_rows = self.repository.get_messages(
+                view=view,
+                sequence=sequence,
+                message_type=PBFTMessageType.PREPARE.value,
+            )
+
+            prepares_by_sender = {}
+
+            for prepare_row in prepare_rows:
+                try:
+                    prepare = json.loads(prepare_row["message_json"])
+                    payload = prepare["payload"]
+                    sender = prepare["sender"]
+
+                    if (
+                        payload.get("membership_epoch") != self.membership.epoch
+                        or payload.get("view") != view
+                        or payload.get("sequence") != sequence
+                        or payload.get("request_digest") != digest
+                        or sender == primary_id
+                        or sender not in self.membership.replica_ids
+                    ):
+                        continue
+
+                    prepares_by_sender.setdefault(sender, prepare)
+
+                except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+                    continue
+
+            certificate = {
+                "membership_epoch": self.membership.epoch,
+                "view": view,
+                "sequence": sequence,
+                "request_digest": digest,
+                "pre_prepare": pre_prepare,
+                "prepares": [
+                    prepares_by_sender[sender]
+                    for sender in sorted(prepares_by_sender)
+                ],
+            }
+
+            try:
+                verify_prepared_certificate(
+                    certificate,
+                    self.membership,
+                )
+            except Exception as exc:
+                raise PBFTSafetyViolation(
+                    f"Prepared sequence {sequence} has incomplete or "
+                    f"invalid certificate evidence: {exc}"
+                ) from exc
+
+            prepared_certificates.append(certificate)
+
+        payload = payload_for_message(
+            PBFTMessageType.VIEW_CHANGE,
+            {
+                "membership_epoch": self.membership.epoch,
+                "new_view": target_view,
+                "stable_checkpoint": checkpoint,
+                "prepared_certificates": prepared_certificates,
+            },
+        )
+
+        message = sign_pbft_message(
+            self.identity,
+            PBFTMessageType.VIEW_CHANGE.value,
+            payload,
+        )
+
+        existing_votes = self.storage.query(
+            """
+            SELECT replica_id
+            FROM pbft_view_change_votes
+            WHERE replica_id = ?
+              AND membership_epoch = ?
+              AND target_view = ?
+            """,
+            (
+                self.replica_id,
+                self.membership.epoch,
+                target_view,
+            ),
+        )
+
+        persisted_message = self.repository.record_local_view_change(message)
+
+        return PBFTTransition(
+            accepted=True,
+            phase=PBFTMessageType.VIEW_CHANGE.value,
+            outgoing=[persisted_message],
+            duplicate=bool(existing_votes),
+        )
+
+
+
+    def _maybe_create_new_view(
+        self,
+        target_view: int,
+    ) -> PBFTTransition | None:
+        """Build and install a NEW-VIEW when this replica is its primary."""
+
+        if (
+            isinstance(target_view, bool)
+            or not isinstance(target_view, int)
+            or target_view <= 0
+        ):
+            raise PBFTProtocolViolation(
+                "Target view must be a positive integer."
+            )
+
+        current_view = self.repository.get_state()["current_view"]
+
+        if target_view <= current_view:
+            raise PBFTProtocolViolation(
+                "Target view must be greater than the current view."
+            )
+
+        primary = self.membership.primary_for_view(target_view)
+
+        if primary.replica_id != self.replica_id:
+            return None
+
+        view_changes = self.repository.get_view_change_messages(
+            target_view
+        )
+
+        by_sender = {
+            message["sender"]: message
+            for message in view_changes
+        }
+
+        if self.replica_id not in by_sender:
+            return None
+
+        required = self.membership.commit_message_count
+
+        if len(by_sender) < required:
+            return None
+
+        selected_senders = [
+            self.replica_id,
+            *sorted(
+                sender
+                for sender in by_sender
+                if sender != self.replica_id
+            )[: required - 1],
+        ]
+
+        selected_view_changes = [
+            by_sender[sender]
+            for sender in selected_senders
+        ]
+
+        checkpoints = [
+            payload_for_message(
+                PBFTMessageType.VIEW_CHANGE,
+                message["payload"],
+            )["stable_checkpoint"]
+            for message in selected_view_changes
+        ]
+
+        checkpoint_sequence = max(
+            checkpoint["sequence"]
+            for checkpoint in checkpoints
+        )
+
+        highest_checkpoints = [
+            checkpoint
+            for checkpoint in checkpoints
+            if checkpoint["sequence"] == checkpoint_sequence
+        ]
+
+        checkpoint_digests = {
+            checkpoint["state_digest"]
+            for checkpoint in highest_checkpoints
+        }
+
+        if len(checkpoint_digests) != 1:
+            raise PBFTSafetyViolation(
+                "Conflicting stable checkpoint digests at "
+                f"sequence {checkpoint_sequence}."
+            )
+
+        candidates: dict[int, list[dict[str, Any]]] = {}
+
+        for view_change in selected_view_changes:
+            vc_payload = payload_for_message(
+                PBFTMessageType.VIEW_CHANGE,
+                view_change["payload"],
+            )
+
+            for certificate in vc_payload["prepared_certificates"]:
+                sequence = certificate["sequence"]
+
+                # A prepared certificate at or below the selected
+                # stable checkpoint must not affect the new log.
+                if sequence <= checkpoint_sequence:
+                    continue
+
+                candidates.setdefault(sequence, []).append(
+                    certificate
+                )
+
+        selected_certificates = {}
+
+        for sequence, certificates in candidates.items():
+            highest_view = max(
+                certificate["view"]
+                for certificate in certificates
+            )
+
+            highest = [
+                certificate
+                for certificate in certificates
+                if certificate["view"] == highest_view
+            ]
+
+            digests = {
+                certificate["request_digest"]
+                for certificate in highest
+            }
+
+            if len(digests) != 1:
+                raise PBFTSafetyViolation(
+                    f"Conflicting prepared digests at sequence {sequence}."
+                )
+
+            reference_envelope = validate_pbft_message(
+                highest[0]["pre_prepare"]
+            )
+            reference_payload = payload_for_message(
+                PBFTMessageType.PRE_PREPARE,
+                reference_envelope.payload,
+            )
+
+            for certificate in highest[1:]:
+                envelope = validate_pbft_message(
+                    certificate["pre_prepare"]
+                )
+                payload = payload_for_message(
+                    PBFTMessageType.PRE_PREPARE,
+                    envelope.payload,
+                )
+
+                if (
+                    payload.get("request") != reference_payload.get("request")
+                    or payload.get("no_op") != reference_payload.get("no_op")
+                ):
+                    raise PBFTSafetyViolation(
+                        "Conflicting prepared request contents at "
+                        f"sequence {sequence}."
+                    )
+
+            selected_certificates[sequence] = highest[0]
+
+        maximum_sequence = max(
+            selected_certificates,
+            default=checkpoint_sequence,
+        )
+
+        pre_prepares = []
+
+        for sequence in range(
+            checkpoint_sequence + 1,
+            maximum_sequence + 1,
+        ):
+            certificate = selected_certificates.get(sequence)
+
+            if certificate is not None:
+                old_envelope = validate_pbft_message(
+                    certificate["pre_prepare"]
+                )
+
+                old_payload = payload_for_message(
+                    PBFTMessageType.PRE_PREPARE,
+                    old_envelope.payload,
+                )
+
+                request = old_payload.get("request")
+                no_op = old_payload.get("no_op")
+                digest = old_payload["request_digest"]
+
+            else:
+                request = None
+                no_op = True
+                digest = no_op_request_digest(
+                    self.membership.epoch,
+                    sequence,
+                )
+
+            payload = payload_for_message(
+                PBFTMessageType.PRE_PREPARE,
+                {
+                    "membership_epoch": self.membership.epoch,
+                    "view": target_view,
+                    "sequence": sequence,
+                    "request_digest": digest,
+                    "request": request,
+                    "no_op": no_op,
+                },
+            )
+
+            pre_prepares.append(
+                sign_pbft_message(
+                    self.identity,
+                    PBFTMessageType.PRE_PREPARE.value,
+                    payload,
+                )
+            )
+
+        new_view_payload = payload_for_message(
+            PBFTMessageType.NEW_VIEW,
+            {
+                "membership_epoch": self.membership.epoch,
+                "view": target_view,
+                "view_changes": selected_view_changes,
+                "pre_prepares": pre_prepares,
+            },
+        )
+
+        new_view_message = sign_pbft_message(
+            self.identity,
+            PBFTMessageType.NEW_VIEW.value,
+            new_view_payload,
+        )
+
+        try:
+            verify_new_view_message(
+                new_view_message,
+                self.membership,
+            )
+        except Exception as exc:
+            raise PBFTSafetyViolation(
+                f"Constructed NEW-VIEW failed verification: {exc}"
+            ) from exc
+
+        installed = self.install_new_view(new_view_message)
+
+        return PBFTTransition(
+            accepted=True,
+            phase=PBFTMessageType.NEW_VIEW.value,
+            outgoing=[
+                new_view_message,
+                *installed.outgoing,
+            ],
+            duplicate=installed.duplicate,
+        )
+
+    def create_checkpoint(self, sequence: int) -> PBFTTransition:
+        """Create and persist this replica's signed checkpoint vote.
+
+        The returned CHECKPOINT message is ready for broadcast. A stable
+        checkpoint is installed only after the repository verifies a
+        2f+1 certificate and the local execution snapshot.
+        """
+        snapshot = self.repository.build_checkpoint_snapshot(sequence)
+        state_digest = self.repository.checkpoint_snapshot_digest(snapshot)
+
+        payload = payload_for_message(
+            PBFTMessageType.CHECKPOINT,
+            {
+                "membership_epoch": self.membership.epoch,
+                "sequence": sequence,
+                "state_digest": state_digest,
+            },
+        )
+
+        message = sign_pbft_message(
+            self.identity,
+            PBFTMessageType.CHECKPOINT.value,
+            payload,
+        )
+
+        existing_votes = self.repository.storage.query(
+            """
+            SELECT replica_id
+            FROM pbft_checkpoint_votes
+            WHERE replica_id = ?
+              AND membership_epoch = ?
+              AND sequence_number = ?
+            """,
+            (
+                self.replica_id,
+                self.membership.epoch,
+                sequence,
+            ),
+        )
+
+        persisted_message = self.repository.record_local_checkpoint(message)
+
+        stable = self.repository.stabilize_checkpoint(
+            sequence,
+            state_digest,
+        )
+
+        return PBFTTransition(
+            accepted=True,
+            phase="CHECKPOINT",
+            outgoing=[persisted_message],
+            duplicate=bool(existing_votes),
+            reason=(
+                None
+                if stable
+                else "Checkpoint is awaiting a 2f+1 certificate "
+                     "and matching local execution state."
+            ),
+        )
+
+
     def receive(self, message: dict[str, Any]) -> PBFTTransition:
         """Process one authenticated normal-case replica message."""
         try:
@@ -658,6 +1175,97 @@ class PBFTConsensus:
             ) from exc
 
         message_type = PBFTMessageType(envelope.type)
+
+        if message_type == PBFTMessageType.NEW_VIEW:
+            return self.install_new_view(message)
+
+        if message_type == PBFTMessageType.VIEW_CHANGE:
+            payload = payload_for_message(
+                PBFTMessageType.VIEW_CHANGE,
+                envelope.payload,
+            )
+
+            target_view = payload["new_view"]
+
+            if payload["membership_epoch"] != self.membership.epoch:
+                raise PBFTProtocolViolation(
+                    "VIEW-CHANGE membership epoch is stale."
+                )
+
+            current_view = self.repository.get_state()["current_view"]
+
+            if target_view < current_view:
+                raise PBFTProtocolViolation(
+                    "VIEW-CHANGE targets an already superseded view."
+                )
+
+            # Authenticate, semantically verify and durably persist the
+            # remote vote. Exact retransmissions remain idempotent.
+            was_new = self.repository.append_verified_message(message)
+
+            # A late VIEW-CHANGE for the currently installed view must
+            # never cause the primary to construct that view again.
+            if target_view == current_view:
+                return PBFTTransition(
+                    accepted=True,
+                    phase=PBFTMessageType.VIEW_CHANGE.value,
+                    duplicate=not was_new,
+                    reason="The target view is already installed.",
+                )
+
+            # Only the deterministic primary can construct NEW-VIEW.
+            # The builder independently checks the 2f+1 quorum and
+            # requires the primary's own VIEW-CHANGE.
+            new_view_transition = self._maybe_create_new_view(
+                target_view
+            )
+
+            if new_view_transition is not None:
+                return new_view_transition
+
+            return PBFTTransition(
+                accepted=True,
+                phase=PBFTMessageType.VIEW_CHANGE.value,
+                duplicate=not was_new,
+                reason=(
+                    "VIEW-CHANGE recorded. NEW-VIEW construction "
+                    "requires the designated primary and a 2f+1 quorum."
+                ),
+            )
+
+        if message_type == PBFTMessageType.CHECKPOINT:
+            payload = payload_for_message(
+                PBFTMessageType.CHECKPOINT,
+                envelope.payload,
+            )
+
+            if payload["membership_epoch"] != self.membership.epoch:
+                raise PBFTProtocolViolation(
+                    "CHECKPOINT membership epoch is stale."
+                )
+
+            # This method authenticates and atomically records the remote
+            # vote. It also rejects a second, conflicting vote by that replica.
+            was_new = self.repository.record_checkpoint_message(message)
+
+            # A duplicate delivery can still trigger stabilization if this
+            # replica's local execution has since caught up.
+            stable = self.repository.stabilize_checkpoint(
+                payload["sequence"],
+                payload["state_digest"],
+            )
+
+            return PBFTTransition(
+                accepted=True,
+                phase="CHECKPOINT",
+                duplicate=not was_new,
+                reason=(
+                    None
+                    if stable
+                    else "Checkpoint is awaiting a 2f+1 certificate "
+                         "and matching local execution state."
+                ),
+            )
 
         if message_type not in {
             PBFTMessageType.PRE_PREPARE,
