@@ -208,6 +208,71 @@ def test_four_replicas_use_distinct_authentication_algorithms(cluster):
     complete_commit_broadcast(cluster, commits)
 
 
+
+@pytest.mark.parametrize("algorithm", ["Falcon-512", "Falcon-1024"])
+def test_four_replicas_complete_pbft_with_falcon_authentication(algorithm):
+    identities = [
+        generate_replica_identity(f"replica-{index}", algorithm)
+        for index in range(4)
+    ]
+
+    members = [
+        ReplicaMember(
+            identity=identity.public_identity,
+            host="127.0.0.1",
+            port=9401 + index,
+        )
+        for index, identity in enumerate(identities)
+    ]
+
+    membership = ReplicaMembership(
+        members,
+        epoch=1,
+        max_byzantine=1,
+    )
+
+    nodes = {}
+    storages = {}
+
+    try:
+        for identity in identities:
+            storage = PBFTStorage(":memory:")
+            storages[identity.replica_id] = storage
+
+            repository = PBFTRepository(
+                storage,
+                membership,
+                identity.replica_id,
+            )
+
+            nodes[identity.replica_id] = PBFTConsensus(
+                identity,
+                membership,
+                repository,
+            )
+
+        cluster = {
+            "identities": identities,
+            "membership": membership,
+            "nodes": nodes,
+            "storages": storages,
+        }
+
+        assert all(identity.algorithm == algorithm for identity in identities)
+
+        request = make_valid_request()
+        _, _, _, commits = broadcast_prepares(cluster, request)
+        complete_commit_broadcast(cluster, commits)
+
+        for node in nodes.values():
+            assert node.execute_committed(0, 1) == "ACCEPTED"
+            assert node.repository.get_state()["last_executed"] == 1
+
+    finally:
+        for storage in storages.values():
+            storage.close()
+
+
 def test_non_primary_cannot_propose(cluster):
     request = make_valid_request()
 
