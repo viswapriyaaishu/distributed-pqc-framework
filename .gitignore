@@ -54,3 +54,5 @@ results/phase2_microbench/
 pbft-local/
 **/replica-identity.json
 **/replica-identity-*.json
+# Isolated PBFT runtime state and authentication secret
+.local-pbft-isolated/

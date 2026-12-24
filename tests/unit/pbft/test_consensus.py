@@ -2068,3 +2068,325 @@ def test_non_primary_receive_does_not_build_new_view(cluster):
         assert transition.outgoing == []
 
     assert non_primary.repository.get_state()["current_view"] == 0
+
+
+
+def test_equivocating_prepare_sender_is_not_counted_for_either_digest(cluster):
+    identities = cluster["identities"]
+    nodes = cluster["nodes"]
+
+    equivocator = identities[1]
+
+    first = sign_pbft_message(
+        equivocator,
+        "PREPARE",
+        {
+            "membership_epoch": 1,
+            "view": 0,
+            "sequence": 1,
+            "request_digest": "a" * 64,
+        },
+    )
+
+    second = sign_pbft_message(
+        equivocator,
+        "PREPARE",
+        {
+            "membership_epoch": 1,
+            "view": 0,
+            "sequence": 1,
+            "request_digest": "b" * 64,
+        },
+    )
+
+    repository = nodes["replica-0"].repository
+
+    assert repository.append_verified_message(first) is True
+    assert repository.append_verified_message(second) is True
+
+    messages = repository.get_messages(
+        view=0,
+        sequence=1,
+        message_type="PREPARE",
+    )
+
+    # Preserve both signed messages as equivocation evidence.
+    assert len(messages) == 2
+
+    # The equivocator must not count toward either quorum.
+    for digest in ("a" * 64, "b" * 64):
+        senders = nodes["replica-0"]._matching_senders(
+            PBFTMessageType.PREPARE,
+            0,
+            1,
+            digest,
+        )
+        assert "replica-1" not in senders
+
+def test_equivocating_commit_sender_is_not_counted_for_either_digest(cluster):
+    identities = cluster["identities"]
+    nodes = cluster["nodes"]
+
+    equivocator = identities[1]
+
+    first = sign_pbft_message(
+        equivocator,
+        "COMMIT",
+        {
+            "membership_epoch": 1,
+            "view": 0,
+            "sequence": 1,
+            "request_digest": "a" * 64,
+        },
+    )
+
+    second = sign_pbft_message(
+        equivocator,
+        "COMMIT",
+        {
+            "membership_epoch": 1,
+            "view": 0,
+            "sequence": 1,
+            "request_digest": "b" * 64,
+        },
+    )
+
+    repository = nodes["replica-0"].repository
+
+    assert repository.append_verified_message(first) is True
+    assert repository.append_verified_message(second) is True
+
+    messages = repository.get_messages(
+        view=0,
+        sequence=1,
+        message_type="COMMIT",
+    )
+
+    # Preserve both signed messages as equivocation evidence.
+    assert len(messages) == 2
+
+    # The equivocator must not count toward either quorum.
+    for digest in ("a" * 64, "b" * 64):
+        senders = nodes["replica-0"]._matching_senders(
+            PBFTMessageType.COMMIT,
+            0,
+            1,
+            digest,
+        )
+        assert "replica-1" not in senders
+
+def test_view_change_certificate_excludes_known_equivocator(cluster):
+    request = make_valid_request()
+    broadcast_prepares(cluster, request)
+
+    node = cluster["nodes"]["replica-1"]
+    conflicting_prepare = sign_pbft_message(
+        cluster["identities"][2],
+        "PREPARE",
+        {
+            "membership_epoch": 1,
+            "view": 0,
+            "sequence": 1,
+            "request_digest": "f" * 64,
+        },
+    )
+
+    assert node.repository.append_verified_message(conflicting_prepare) is True
+
+    transition = node.initiate_view_change(1)
+    assert transition.accepted is True
+
+    certificate = transition.outgoing[0]["payload"]["prepared_certificates"][0]
+    prepare_senders = {
+        prepare["sender"] for prepare in certificate["prepares"]
+    }
+
+    assert "replica-2" not in prepare_senders
+    assert len(prepare_senders) >= cluster["membership"].prepare_message_count
+
+
+def test_view_change_fails_when_equivocators_leave_insufficient_prepares(cluster):
+    request = make_valid_request()
+    broadcast_prepares(cluster, request)
+
+    node = cluster["nodes"]["replica-1"]
+
+    for index in (2, 3):
+        conflicting_prepare = sign_pbft_message(
+            cluster["identities"][index],
+            "PREPARE",
+            {
+                "membership_epoch": 1,
+                "view": 0,
+                "sequence": 1,
+                "request_digest": "f" * 64,
+            },
+        )
+        assert node.repository.append_verified_message(conflicting_prepare) is True
+
+    with pytest.raises(
+        PBFTSafetyViolation,
+        match="incomplete or invalid certificate evidence",
+    ):
+        node.initiate_view_change(1)
+
+
+def test_primary_does_not_prepare_when_equivocators_leave_insufficient_votes(cluster):
+    request = make_valid_request()
+    primary = cluster["nodes"]["replica-0"]
+
+    proposal = primary.propose(request)
+    digest = transaction_request_digest(request)
+    conflicting_digest = "f" * 64
+
+    prepare_payload = {
+        "membership_epoch": 1,
+        "view": 0,
+        "sequence": 1,
+        "request_digest": digest,
+    }
+    conflicting_payload = {
+        **prepare_payload,
+        "request_digest": conflicting_digest,
+    }
+
+    # Two backups equivocate; only replica-3 remains eligible.
+    for replica_index in (1, 2):
+        for payload in (prepare_payload, conflicting_payload):
+            message = sign_pbft_message(
+                cluster["identities"][replica_index],
+                PBFTMessageType.PREPARE.value,
+                payload_for_message(PBFTMessageType.PREPARE, payload),
+            )
+            assert primary.repository.append_verified_message(message) is True
+
+    honest_prepare = sign_pbft_message(
+        cluster["identities"][3],
+        PBFTMessageType.PREPARE.value,
+        payload_for_message(PBFTMessageType.PREPARE, prepare_payload),
+    )
+    assert primary.repository.append_verified_message(honest_prepare) is True
+
+    eligible = primary._matching_senders(
+        PBFTMessageType.PREPARE,
+        0,
+        1,
+        digest,
+    )
+    assert eligible == {"replica-3"}
+
+    outgoing = primary._maybe_commit(0, 1, digest)
+
+    slot = primary._slot(0, 1)
+    assert outgoing == []
+    assert slot is not None
+    assert slot["prepared"] == 0
+    assert slot["committed"] == 0
+
+
+def test_equivocating_commit_senders_cannot_reach_commit_quorum(cluster):
+    request, _, _, _ = broadcast_prepares(cluster, make_valid_request())
+    primary = cluster["nodes"]["replica-0"]
+    digest = transaction_request_digest(request)
+    conflicting_digest = "e" * 64
+
+    commit_payload = {
+        "membership_epoch": 1,
+        "view": 0,
+        "sequence": 1,
+        "request_digest": digest,
+    }
+    conflicting_payload = {
+        **commit_payload,
+        "request_digest": conflicting_digest,
+    }
+
+    # The local replica and replica-1 provide valid matching COMMITs.
+    for replica_index in (0, 1):
+        identity = cluster["identities"][replica_index]
+        existing_senders = primary._matching_senders(
+            PBFTMessageType.COMMIT,
+            0,
+            1,
+            digest,
+        )
+
+        if identity.replica_id in existing_senders:
+            continue
+
+        message = sign_pbft_message(
+            identity,
+            PBFTMessageType.COMMIT.value,
+            payload_for_message(PBFTMessageType.COMMIT, commit_payload),
+        )
+        assert primary.repository.append_verified_message(message) is True
+
+    # Replicas 2 and 3 each sign two different digests for the same slot.
+    for replica_index in (2, 3):
+        for payload in (commit_payload, conflicting_payload):
+            message = sign_pbft_message(
+                cluster["identities"][replica_index],
+                PBFTMessageType.COMMIT.value,
+                payload_for_message(PBFTMessageType.COMMIT, payload),
+            )
+            assert primary.repository.append_verified_message(message) is True
+
+    eligible = primary._matching_senders(
+        PBFTMessageType.COMMIT,
+        0,
+        1,
+        digest,
+    )
+    assert eligible == {"replica-0", "replica-1"}
+
+    committed = primary._mark_committed_if_quorum(0, 1, digest)
+
+    slot = primary._slot(0, 1)
+    assert committed is False
+    assert slot is not None
+    assert slot["prepared"] == 1
+    assert slot["committed"] == 0
+
+def test_matching_senders_rejects_malformed_persisted_message(cluster):
+    node = cluster["nodes"]["replica-0"]
+    storage = cluster["storages"]["replica-0"]
+
+    with storage.transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO pbft_messages (
+                message_hash,
+                message_type,
+                sender,
+                membership_epoch,
+                view_number,
+                sequence_number,
+                request_digest,
+                message_json,
+                received_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "malformed-consensus-test-row",
+                "PREPARE",
+                "replica-1",
+                1,
+                0,
+                1,
+                "a" * 64,
+                "{invalid-json",
+                0.0,
+            ),
+        )
+
+    with pytest.raises(
+        PBFTRepositoryError,
+        match="Malformed persisted PREPARE message",
+    ):
+        node._matching_senders(
+            PBFTMessageType.PREPARE,
+            0,
+            1,
+            "a" * 64,
+        )

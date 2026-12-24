@@ -299,26 +299,58 @@ class PBFTConsensus:
             message_type=message_type.value,
         )
 
-        senders: set[str] = set()
+        # Track every distinct digest signed by each replica
+        # within the same membership epoch and PBFT slot.
+        sender_digests: dict[tuple[str, int], set[str]] = {}
 
         for row in rows:
             try:
                 message = json.loads(row["message_json"])
-                payload = message["payload"]
 
-                if payload.get("request_digest") != digest:
-                    continue
+                if not isinstance(message, dict):
+                    raise ValueError("message envelope must be an object")
+
+                payload = message.get("payload")
+                if not isinstance(payload, dict):
+                    raise ValueError("message payload must be an object")
 
                 sender = message["sender"]
+                epoch = payload["membership_epoch"]
+                request_digest = payload["request_digest"]
 
-                # Membership and signature validation happened before the
-                # message entered the repository.
-                if sender in self.membership.replica_ids:
-                    senders.add(sender)
-            except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+                if not isinstance(sender, str) or not sender:
+                    raise ValueError("message sender must be a non-empty string")
+
+                if not isinstance(epoch, int) or isinstance(epoch, bool):
+                    raise ValueError("membership epoch must be an integer")
+
+                if not isinstance(request_digest, str) or not request_digest:
+                    raise ValueError("request digest must be a non-empty string")
+
+            except (KeyError, TypeError, ValueError) as exc:
+                raise PBFTRepositoryError(
+                    f"Malformed persisted {message_type.value} message "
+                    f"for PBFT slot view={view}, sequence={sequence}"
+                ) from exc
+
+            if sender not in self.membership.replica_ids:
                 continue
 
-        return senders
+            if epoch != self.membership.epoch:
+                continue
+
+            key = (sender, epoch)
+            sender_digests.setdefault(key, set()).add(request_digest)
+
+        # Exclude equivocating replicas from every digest's quorum.
+        return {
+            sender
+            for (sender, epoch), digests in sender_digests.items()
+            if epoch == self.membership.epoch
+            and len(digests) == 1
+            and digest in digests
+        }
+
 
     def _mark_prepared(
         self,
@@ -761,6 +793,13 @@ class PBFTConsensus:
                 message_type=PBFTMessageType.PREPARE.value,
             )
 
+            eligible_senders = self._matching_senders(
+                PBFTMessageType.PREPARE,
+                view,
+                sequence,
+                digest,
+            )
+
             prepares_by_sender = {}
 
             for prepare_row in prepare_rows:
@@ -776,6 +815,7 @@ class PBFTConsensus:
                         or payload.get("request_digest") != digest
                         or sender == primary_id
                         or sender not in self.membership.replica_ids
+                        or sender not in eligible_senders
                     ):
                         continue
 

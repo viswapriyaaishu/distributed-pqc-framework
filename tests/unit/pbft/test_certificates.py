@@ -1390,3 +1390,135 @@ def test_new_view_rejects_prepared_certificate_at_or_below_stable_checkpoint():
         match="invalid VIEW-CHANGE envelope",
     ):
         verify_new_view_message(message, membership)
+
+
+from dpqc.pbft.certificates import verify_commit_certificate
+
+
+def make_commit_messages(identities, membership, *, view=0, sequence=7,
+                         digest="a" * 64):
+    return [
+        sign_pbft_message(
+            identity,
+            "COMMIT",
+            {
+                "membership_epoch": membership.epoch,
+                "view": view,
+                "sequence": sequence,
+                "request_digest": digest,
+            },
+        )
+        for identity in identities[:membership.commit_message_count]
+    ]
+
+
+def test_valid_commit_certificate():
+    membership, identities = make_members()
+    messages = make_commit_messages(identities, membership)
+
+    assert verify_commit_certificate(
+        messages,
+        membership,
+        membership_epoch=1,
+        view=0,
+        sequence=7,
+        request_digest="a" * 64,
+    ) is True
+
+
+def test_commit_certificate_rejects_insufficient_signatures():
+    membership, identities = make_members()
+    messages = make_commit_messages(identities, membership)[:2]
+
+    with pytest.raises(PBFTCertificateError, match="at least 3"):
+        verify_commit_certificate(
+            messages,
+            membership,
+            membership_epoch=1,
+            view=0,
+            sequence=7,
+            request_digest="a" * 64,
+        )
+
+
+def test_commit_certificate_rejects_duplicate_senders():
+    membership, identities = make_members()
+    messages = make_commit_messages(identities, membership)
+    messages[1] = messages[0]
+
+    with pytest.raises(PBFTCertificateError, match="duplicate"):
+        verify_commit_certificate(
+            messages,
+            membership,
+            membership_epoch=1,
+            view=0,
+            sequence=7,
+            request_digest="a" * 64,
+        )
+
+
+def test_commit_certificate_rejects_invalid_signature():
+    membership, identities = make_members()
+    messages = make_commit_messages(identities, membership)
+    messages[0]["signature"] = "ZmFrZQ=="
+
+    with pytest.raises(PBFTCertificateError, match="invalid COMMIT signature"):
+        verify_commit_certificate(
+            messages,
+            membership,
+            membership_epoch=1,
+            view=0,
+            sequence=7,
+            request_digest="a" * 64,
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("membership_epoch", 2),
+        ("view", 1),
+        ("sequence", 8),
+        ("request_digest", "b" * 64),
+    ],
+)
+def test_commit_certificate_rejects_mismatched_slot(field, value):
+    membership, identities = make_members()
+    messages = make_commit_messages(identities, membership)
+    messages[0]["payload"][field] = value
+
+    with pytest.raises(PBFTCertificateError, match="does not match"):
+        verify_commit_certificate(
+            messages,
+            membership,
+            membership_epoch=1,
+            view=0,
+            sequence=7,
+            request_digest="a" * 64,
+        )
+
+
+def test_commit_certificate_rejects_unregistered_sender():
+    membership, identities = make_members()
+    outsider = generate_replica_identity("outsider", "Ed25519")
+    messages = make_commit_messages(identities, membership)
+    messages[0] = sign_pbft_message(
+        outsider,
+        "COMMIT",
+        {
+            "membership_epoch": 1,
+            "view": 0,
+            "sequence": 7,
+            "request_digest": "a" * 64,
+        },
+    )
+
+    with pytest.raises(PBFTCertificateError, match="not in membership"):
+        verify_commit_certificate(
+            messages,
+            membership,
+            membership_epoch=1,
+            view=0,
+            sequence=7,
+            request_digest="a" * 64,
+        )

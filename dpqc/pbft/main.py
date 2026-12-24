@@ -83,6 +83,40 @@ def load_identity(identity_path: Path) -> ReplicaIdentity:
     )
 
 
+def load_auth_token(config_dir: Path) -> str:
+    """Load the cluster token from local config, falling back to the environment."""
+
+    token_path = config_dir / "auth-token.env"
+
+    if token_path.is_file():
+        entries = [
+            line.strip()
+            for line in token_path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+
+        values = [
+            line.split("=", 1)[1]
+            for line in entries
+            if line.startswith("DPQC_PBFT_AUTH_TOKEN=")
+        ]
+
+        if len(values) != 1 or not values[0]:
+            raise RuntimeError(
+                "Authentication token file has an invalid structure"
+            )
+
+        return values[0]
+
+    token = os.environ.get("DPQC_PBFT_AUTH_TOKEN")
+    if token:
+        return token
+
+    raise RuntimeError(
+        f"Authentication token not found: {token_path}"
+    )
+
+
 def load_membership(membership_path: Path) -> ReplicaMembership:
     """Load and validate the shared public membership configuration."""
 
@@ -115,6 +149,12 @@ def main() -> None:
         type=Path,
         default=Path(".local-pbft"),
         help="Directory containing membership.json and replica identities",
+    )
+
+    parser.add_argument(
+        "--enable-recovery",
+        action="store_true",
+        help="Enable automatic verified PBFT state recovery from peers",
     )
 
     args = parser.parse_args()
@@ -161,17 +201,12 @@ def main() -> None:
         )
 
         # All replicas in this cluster must use the same transport token.
-        auth_token = os.environ.get("DPQC_PBFT_AUTH_TOKEN")
-
-        if not auth_token:
-            raise RuntimeError(
-                "Set the DPQC_PBFT_AUTH_TOKEN environment variable "
-                "before starting the replica."
-            )
+        auth_token = load_auth_token(config_dir)
 
         app = create_app(
             consensus,
             auth_token=auth_token,
+            recovery_enabled=args.enable_recovery,
         )
 
         print()

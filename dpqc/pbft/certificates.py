@@ -9,6 +9,7 @@ from .authentication import verify_pbft_message
 from .membership import PBFTMembershipError, ReplicaMembership
 from .messages import (
     CheckpointCertificate,
+    CommitPayload,
     NewViewPayload,
     PBFTMessageType,
     PrePreparePayload,
@@ -585,3 +586,93 @@ def select_new_view_stable_checkpoint(
         )
 
     return selected[0].model_dump(mode="json")
+
+
+def verify_commit_certificate(
+    commit_messages: list[Mapping[str, Any]],
+    membership: ReplicaMembership,
+    *,
+    membership_epoch: int,
+    view: int,
+    sequence: int,
+    request_digest: str,
+) -> bool:
+    """Verify signed COMMIT evidence for one historical PBFT slot.
+
+    Every signer must be a distinct registered replica with a valid
+    signature. The primary is eligible to count toward the COMMIT quorum.
+    The recovering replica is not required to have signed.
+    """
+    if not isinstance(membership, ReplicaMembership):
+        raise PBFTCertificateError("a valid PBFT membership is required")
+
+    if membership_epoch != membership.epoch:
+        raise PBFTCertificateError("commit certificate membership epoch mismatch")
+
+    if not isinstance(commit_messages, list):
+        raise PBFTCertificateError("commit messages must be a list")
+
+    required = membership.commit_message_count
+
+    if len(commit_messages) < required:
+        raise PBFTCertificateError(
+            f"commit certificate requires at least {required} distinct signatures"
+        )
+
+    seen_senders: set[str] = set()
+
+    for raw_message in commit_messages:
+        try:
+            message = validate_pbft_message(raw_message)
+        except (ValidationError, TypeError, ValueError) as exc:
+            raise PBFTCertificateError(
+                "commit certificate contains a structurally invalid message"
+            ) from exc
+
+        if message.type != PBFTMessageType.COMMIT.value:
+            raise PBFTCertificateError(
+                "commit certificate contains a non-COMMIT message"
+            )
+
+        if message.sender in seen_senders:
+            raise PBFTCertificateError(
+                "commit certificate contains duplicate replica senders"
+            )
+
+        seen_senders.add(message.sender)
+
+        try:
+            member = membership.get(message.sender)
+        except PBFTMembershipError as exc:
+            raise PBFTCertificateError(
+                "commit message sender is not in membership"
+            ) from exc
+
+        try:
+            payload = CommitPayload.model_validate(message.payload)
+        except (ValidationError, TypeError, ValueError) as exc:
+            raise PBFTCertificateError(
+                "commit certificate contains an invalid COMMIT payload"
+            ) from exc
+
+        if (
+            payload.membership_epoch != membership_epoch
+            or payload.view != view
+            or payload.sequence != sequence
+            or payload.request_digest != request_digest
+        ):
+            raise PBFTCertificateError(
+                f"COMMIT from {message.sender} does not match the expected slot"
+            )
+
+        if not verify_pbft_message(raw_message, member.identity):
+            raise PBFTCertificateError(
+                f"invalid COMMIT signature from {message.sender}"
+            )
+
+    if len(seen_senders) < required:
+        raise PBFTCertificateError(
+            f"commit certificate requires {required} distinct replica signatures"
+        )
+
+    return True
